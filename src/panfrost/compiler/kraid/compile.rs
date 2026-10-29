@@ -320,6 +320,8 @@ pub extern "C" fn kraid_compile_nir(
         pass!(s.opt_promote_consts(&mut info.fau));
     }
     pass!(s.opt_exec_units());
+    pass!(s.opt_fuse_csel());
+    pass!(s.opt_dce());
     pass!(s.legalize_early());
     pass!(s.schedule_for_pressure());
     pass!(s.legalize_late());
