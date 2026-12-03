@@ -6,9 +6,9 @@ Qualcomm Adreno GPUs (`src/freedreno/vulkan/`). Outside Turnip there are a few
 smaller changes, each described below: rotated presents and a build switch in the
 Wayland window-system code, compressed swapchain buffers on Android
 (`src/vulkan/wsi/`), a faster dynamic-state copy in the shared Vulkan runtime
-(`src/vulkan/runtime/`), the Adreno 613 and 722 entries in the freedreno device
-table (`src/freedreno/common/`), and two gralloc fixes for newer Qualcomm buffer
-handles (`src/util/u_gralloc/`).
+(`src/vulkan/runtime/`), the Adreno 613, 722, 845 and 850 entries in the
+freedreno device table (`src/freedreno/common/`), and two gralloc fixes for newer
+Qualcomm buffer handles (`src/util/u_gralloc/`).
 
 The emulator's GS (graphics) renderer reads the render target it is drawing into,
 inside the render pass, on almost every frame of many games. How a driver makes
@@ -22,7 +22,7 @@ kind of change a downstream can make and an upstream should not.
 
 | Branch | Base | What |
 |---|---|---|
-| `armsx2/main` | upstream Mesa `main` of 2026-11-16 (`fd3877af96e`, Mesa 27.0.0-devel), rebased from time to time | The release line. Current packs are built from here. |
+| `armsx2/main` | upstream Mesa `main` of 2026-12-03 (`ec0875f62d1`, Mesa 27.0.0-devel), rebased from time to time | The release line. Current packs are built from here. |
 | `armsx2/26.1.2` | Mesa tag `mesa-26.1.2` | The older line, kept for the records that were measured on it. Mesa before 26.2 hangs on some depth/stencil draws on Adreno 6xx, so ARMSX2 turns its stencil buffer off under it, which costs speed. |
 
 Each branch is the base plus a short series of ARMSX2 commits; `git log
@@ -45,6 +45,33 @@ our cheaper per-pass bookkeeping keeps its single locked lookup and clock-free
 handles, and takes upstream's memory ordering and its cleanup of old latency
 timestamps.
 
+The 2026-12-03 rebase dropped one of our commits, because upstream now does the
+same thing: `tu: Point to tu_program_state instead of copying it` (`2cf3bd78b8d`)
+replaces our cheaper pipeline bind. Upstream leaves the pointer null until the
+first graphics bind instead of pointing it at an all-zero state, and checks for
+null where a descriptor-set bind reads it. Three upstream changes overlap ours
+without replacing them:
+
+- The autotuner's render-pass history map is now held through a `unique_ptr`
+  (a GCC 11 build fix). Our single locked lookup uses it the same way.
+- Upstream limits the combined image/sampler descriptor preload to 16 elements
+  per stage. On Adreno 6xx our commit still preloads none of them, so the limit
+  applies only to Adreno 7xx.
+- Upstream added the `QCTDD05884411_stencil_toggle` quirk on every Adreno 6xx
+  generation: a draw tested both early and late (`EARLY_Z_LATE_Z`) on a
+  D32_SFLOAT_S8_UINT attachment with the stencil test on is moved to `LATE_Z`,
+  discarding or not, because two such draws that differ in the stencil test can
+  hang the GPU. That covers our D32S8 discard demotion's stencil case, and it
+  also moves to `LATE_Z` a depth-writing shader that our early-test change
+  would test early, when the stencil test is on. Both of ours stay for the
+  draws the quirk does not touch.
+
+Upstream also brought the device-table work our 8xx rows had carried ahead of
+the rebase: the Adreno 812, 825 and 831 rows, the a8xx VPC cache sizes grouped
+by GMEM size, the doubled per-wave private memory on gen1 parts, and a GMEM size
+recorded in every row (Turnip still uses the size the kernel reports, and warns
+where the table disagrees).
+
 ## What the patches do
 
 **Feedback-loop reads on Adreno 6xx (`tu: cheaper coherent in-pass attachment read
@@ -65,14 +92,6 @@ colour-write-to-fragment-read barrier would have produced (CCU colour clean,
 cache invalidate, wait-for-idle), so the application can drop that barrier.
 Overlapping primitives inside one draw are still ordered only when the pipeline
 asks for rasterization-order attachment access, as in stock a7xx.
-
-**Cheaper pipeline binds (`tu: point at the bound pipeline's program state instead
-of copying it`).** Every graphics `vkCmdBindPipeline` copied the pipeline's whole
-program state, about 10 KB, into the command buffer, though draws only read a few
-hundred bytes of it. The command buffer now points at the pipeline's copy. The GPU
-receives exactly the same commands. On an Adreno 650 this cut the emulator's GS
-thread time by about 9% in a game that switches pipelines 4,400 times a frame. It
-applies to Adreno 6xx and 7xx alike.
 
 **Cheaper dynamic-state copy (`vulkan/runtime: skip the rasterization and stencil
 copy …`, `… skip more unchanged groups …`).** Turnip copies a pipeline's dynamic
@@ -249,7 +268,8 @@ GPU behaves as in `axfl2-005`. The record is in the ARMSX2 umbrella,
 as cached-coherent on KGSL Adreno 8xx`).** The third change above, widened from the
 Adreno 722's chip id to the chip generation under KGSL: the uncached host-visible
 memory type is allocated cached-coherent on the 722 and on every Adreno 8xx part
-under KGSL (the 810, 829, 830, 840, X2-85 and X2-90 entries of the device table),
+under KGSL (the 810, 812, 825, 829, 830, 831, 840, 845, 850, X2-45, X2-85 and X2-90
+entries of the device table),
 wherever the kernel reports cached-coherent memory. The 8xx parts under msm and
 virtio keep the uncached type, because exported and shared buffers are allocated
 through it there and nothing has measured that. Qualcomm's Vulkan driver on the
@@ -267,6 +287,14 @@ drirc option on `axfl3-004` gave -1.2% at 2x and -7.7% at 5x on that scene. Fina
 frames were pixel-identical to `axfl3-004` on all 22 dumps of the accuracy corpus
 (4 frames each, no differing pixel). The 830 was tested by replays only, not by
 playing the app.
+
+**Adreno 845 and 850 (`freedreno: Add Adreno 845 and 850`).** Device table rows for
+two parts upstream has none for, so Turnip finds a device on them instead of none.
+They are gen2 parts like the a840, with the chip ids, slice counts and GMEM sizes of
+the kernel's GPU catalog (the 850 with three slices reads 0x44051431, the 845
+0x44041430) and the 840's context registers and cache sizes. The two-slice ids of
+both follow the kernel's slice-count rule and have not been seen. Neither part has
+been run.
 
 **Wayland build switch (`wsi/wayland: let a build opt out of wl_fixes …`).** Lets
 the ARM Linux build target an older `libwayland` than the build host has. It changes
