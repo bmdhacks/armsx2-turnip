@@ -1737,6 +1737,98 @@ add_gpus([
         raw_magic_regs = a8xx_base_raw_magic_regs,
     ))
 
+# The Adreno 850 (Snapdragon 8 Elite Gen 6, SM8975) and the Adreno 845 are
+# gen2 parts with up to three slices, like the a840. The 845 is the 850
+# without the matrix ALU, which Turnip does not use. The kernel puts the
+# number of enabled slices in bits 7:4 of the chip id, so the base ids
+# 0x44051401 (850) and 0x44041400 (845) read 0x44051431 and 0x44041430 with
+# all three slices. KGSL reports 0x44051431 and 18 MiB of GMEM on the 850;
+# the kernel's catalog gives the 845 12 MiB. The context registers, register
+# file and cache sizes are the a840's: no capture of Qualcomm's driver on
+# either part exists.
+add_gpus([
+        GPUId(chip_id=0xffff44051431, name="Adreno (TM) 850"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
+         GPUProps(shading_rate_matches_vk = True)],
+        gmem_size = 18 * 1024 * 1024,
+        num_ccu = 6,
+        num_slices = 3,
+        tile_align_w = 96,
+        tile_align_h = 32,
+        tile_max_w = 16416,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 64 * 2 * 32,
+        raw_magic_regs = a8xx_base_raw_magic_regs,
+    ))
+
+add_gpus([
+        GPUId(chip_id=0xffff44041430, name="Adreno (TM) 845"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
+         GPUProps(shading_rate_matches_vk = True)],
+        gmem_size = 12 * 1024 * 1024,
+        num_ccu = 6,
+        num_slices = 3,
+        tile_align_w = 96,
+        tile_align_h = 32,
+        tile_max_w = 16416,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 64 * 2 * 32,
+        raw_magic_regs = a8xx_base_raw_magic_regs,
+    ))
+
+# Two-slice configurations of the 850 and 845, as the a840 has one. No such
+# part has been seen; the ids follow the kernel's slice-count rule, and the
+# GMEM sizes are two thirds of the three-slice parts', as the a840's are.
+add_gpus([
+        GPUId(chip_id=0xffff44051421, name="Adreno (TM) 850"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
+         GPUProps(shading_rate_matches_vk = True)],
+        gmem_size = 12 * 1024 * 1024,
+        num_ccu = 4,
+        num_slices = 2,
+        tile_align_w = 64,
+        tile_align_h = 32,
+        tile_max_w = 16384,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 64 * 2 * 32,
+        raw_magic_regs = a8xx_base_raw_magic_regs,
+    ))
+
+add_gpus([
+        GPUId(chip_id=0xffff44041420, name="Adreno (TM) 845"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
+         GPUProps(shading_rate_matches_vk = True)],
+        gmem_size = 8 * 1024 * 1024,
+        num_ccu = 4,
+        num_slices = 2,
+        tile_align_w = 64,
+        tile_align_h = 32,
+        tile_max_w = 16384,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 64 * 2 * 32,
+        raw_magic_regs = a8xx_base_raw_magic_regs,
+    ))
+
 add_gpus([
         GPUId(chip_id=0xffff44070031, name="Adreno (TM) X2-85"),
         GPUId(chip_id=0xffff44060030, name="Adreno (TM) X2-85"),
