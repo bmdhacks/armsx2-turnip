@@ -208,6 +208,8 @@ jobs:
           print(f'| Driver reports | `Mesa {lin["mesa_version"]} (git-{tag})` |')
           print(f'| Android `libvulkan_freedreno.so` sha256 | `{and_["sha256"]}` |')
           print(f'| ARM Linux `libvulkan_freedreno.so` sha256 | `{lin["sha256"]}` |')
+          pgo = and_.get("pgo", {})
+          print(f'| Android PGO profile | {"sha256 `" + pgo["sha256"] + "`" if pgo.get("mode") == "use" else "none"} |')
           print(f'| ARM Linux window systems | {lin["platforms"]} |')
           print(f'| Built by | [GitHub Actions run]({run}) |')
           PY

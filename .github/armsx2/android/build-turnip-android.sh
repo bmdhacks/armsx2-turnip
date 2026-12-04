@@ -30,6 +30,9 @@ JOBS="8"
 PATCHES=()
 BASELINE="$SELF_DIR/device-baseline/android13-sphal.json"
 PACK_NAME=""                # human name in meta.json; defaults to the tag
+PGO_USE="$SELF_DIR/turnip.profdata"   # profile for -fprofile-use; built without PGO when absent
+PGO_GENERATE=""             # C file linked into an instrumented (-fprofile-generate) build
+PGO_REPORT=0
 
 usage() {
     cat <<'EOF'
@@ -53,6 +56,18 @@ build-turnip-android.sh -- build a Turnip driver pack for the ARMSX2 Android app
                       (default ~/armsx2-e15).
   --baseline FILE     Android baseline json for the loadability gate.
   --jobs N            ninja -j N (default 8: this host is shared with other lanes).
+  --pgo-use FILE      Build with clang's -fprofile-use=FILE (default: turnip.profdata
+                      beside this script). A missing or unreadable profile builds
+                      without PGO and says so; functions whose code changed since
+                      training get no profile and are built as without PGO.
+  --no-pgo            Build without a profile.
+  --pgo-generate FILE Instrumented build (-fprofile-generate) for profile training.
+                      FILE is a C source compiled and linked into the driver; it has
+                      to write the profile from inside the app (the app is killed,
+                      not exited). Never ship such a pack.
+  --pgo-report        With a profile: print a "Funcname=..., Hash=..." line for every
+                      function and a warning for every record dropped on a hash
+                      mismatch into the ninja log, for a match report.
   -h, --help          This.
 
 The pack lands in <work>/out/turnip-<tag>-android/ with a .zip beside it. The .zip is
@@ -73,6 +88,10 @@ while [[ $# -gt 0 ]]; do
         --work)       WORK_DIR="$2"; shift 2 ;;
         --baseline)   BASELINE="$2"; shift 2 ;;
         --jobs)       JOBS="$2"; shift 2 ;;
+        --pgo-use)    PGO_USE="$2"; shift 2 ;;
+        --no-pgo)     PGO_USE=""; shift ;;
+        --pgo-generate) PGO_GENERATE="$2"; shift 2 ;;
+        --pgo-report) PGO_REPORT=1; shift ;;
         -h|--help)    usage; exit 0 ;;
         *) echo "build-turnip-android.sh: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
     esac
@@ -94,6 +113,7 @@ die() { echo "build-turnip-android.sh: $*" >&2; exit 1; }
 [[ -d "$NDK_DIR" ]] || die "no NDK at $NDK_DIR"
 [[ -f "$BASELINE" ]] || die "no device baseline at $BASELINE"
 [[ "$API" =~ ^[0-9]+$ ]] || die "--api must be a number"
+[[ -z "$PGO_GENERATE" || -f "$PGO_GENERATE" ]] || die "--pgo-generate: no file $PGO_GENERATE"
 
 VENV_DIR="${VENV_DIR:-$WORK_DIR/venv}"
 MESON="$VENV_DIR/bin/meson"
@@ -276,10 +296,52 @@ case "$PROFILE" in
         ;;
 esac
 
+# PGO. Internal-linkage functions are keyed in a profile by their source path;
+# -static-func-full-module-prefix=false keeps only the file name, so a profile
+# trained from one build directory applies in another (msi, CI). It has to be on
+# both the instrumented and the optimized build. The profile is copied into the
+# work directory under its hash and the build directory is always made fresh, so
+# no object compiled with another profile survives.
+PGO_MODE="none"; PGO_SHA=""; PGO_NOTE=""
+PGO_CFLAGS=""; PGO_LDFLAGS=""
+PGO_KEY="-mllvm -static-func-full-module-prefix=false"
+if [[ -n "$PGO_GENERATE" ]]; then
+    PGO_MODE="generate"
+    PGO_SHA="$(sha256sum "$PGO_GENERATE" | cut -d' ' -f1)"
+    mkdir -p "$WORK_DIR/pgo"
+    WRITER_O="$WORK_DIR/pgo/profile-writer-$BUILD_TAG.o"
+    "$CC_BIN" -O2 -fPIC -DPGO_DRIVER_NAME='"turnip"' -c "$PGO_GENERATE" -o "$WRITER_O" \
+        || die "--pgo-generate: $PGO_GENERATE does not compile"
+    PGO_CFLAGS=" -fprofile-generate $PGO_KEY"
+    # -llog for the writer's logcat lines (the driver links it anyway). -z nodelete:
+    # the writer's thread runs until the process ends, so the driver
+    # must never be unmapped under it.
+    PGO_LDFLAGS="-fprofile-generate $WRITER_O -llog -Wl,-z,nodelete"
+elif [[ -n "$PGO_USE" && -f "$PGO_USE" ]]; then
+    PGO_SHA="$(sha256sum "$PGO_USE" | cut -d' ' -f1)"
+    mkdir -p "$WORK_DIR/pgo"
+    STAGED="$WORK_DIR/pgo/turnip-${PGO_SHA:0:16}.profdata"
+    cp "$PGO_USE" "$STAGED"
+    if echo 'int f(int x) { return x + 1; }' | "$CC_BIN" -O2 -fprofile-use="$STAGED" -x c -c - -o /dev/null 2> "$LOG_DIR/pgo-probe-$BUILD_TAG.log"; then
+        PGO_MODE="use"
+        PGO_CFLAGS=" -fprofile-use=$STAGED $PGO_KEY -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-profile-instr-missing"
+        [[ $PGO_REPORT -eq 1 ]] && PGO_CFLAGS="$PGO_CFLAGS -mllvm -pgo-trace-func-hash= -Wbackend-plugin"
+    else
+        PGO_NOTE="the compiler cannot read $PGO_USE (log: $LOG_DIR/pgo-probe-$BUILD_TAG.log)"
+        echo "::warning::PGO profile unreadable, building without PGO: $PGO_NOTE"
+    fi
+elif [[ -n "$PGO_USE" ]]; then
+    PGO_NOTE="no profile at $PGO_USE"
+fi
+echo "  pgo            : $PGO_MODE${PGO_SHA:+ (sha256 $PGO_SHA)}${PGO_NOTE:+ -- $PGO_NOTE}"
+
 MESON_OPTS+=(
-    "-Dc_args=${COMMON_FLAGS}${CFLAGS_EXTRA}"
-    "-Dcpp_args=${COMMON_FLAGS}${CFLAGS_EXTRA}"
+    "-Dc_args=${COMMON_FLAGS}${CFLAGS_EXTRA}${PGO_CFLAGS}"
+    "-Dcpp_args=${COMMON_FLAGS}${CFLAGS_EXTRA}${PGO_CFLAGS}"
 )
+if [[ -n "$PGO_LDFLAGS" ]]; then
+    MESON_OPTS+=( "-Dc_link_args=$PGO_LDFLAGS" "-Dcpp_link_args=$PGO_LDFLAGS" )
+fi
 
 # THE VERIFICATION HOOK. bin/git_sha1_gen.py reads this env var, truncates it to 10
 # chars and emits `#define MESA_GIT_SHA1 " (git-<tag>)"`. tu_device.cc pastes that onto
@@ -385,6 +447,7 @@ doc = {
   "android_api": $API,
   "ndk": "$NDK_DIR",
   "patches": $PATCH_MANIFEST,
+  "pgo": {"mode": "$PGO_MODE", "sha256": "$PGO_SHA", "note": "$PGO_NOTE"},
   "meson_options": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${MESON_OPTS[@]}"),
   "library_name": "libvulkan_freedreno.so",
   "build_id": "$BUILD_ID",
@@ -430,3 +493,4 @@ echo "=== done ==="
 echo "  package : $PKG_DIR"
 echo "  zip     : $ZIP"
 echo "  banner  : driverInfo will read 'Mesa $MESA_VERSION (git-$BUILD_TAG)'"
+echo "  pgo     : $PGO_MODE${PGO_SHA:+ (sha256 $PGO_SHA)}"
