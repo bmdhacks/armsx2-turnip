@@ -91,6 +91,23 @@ tu_bo_init_new_explicit_iova(struct tu_device *dev,
 }
 
 VkResult
+tu_bo_init_userptr(struct tu_device *dev, struct tu_bo **bo, uint64_t size,
+                   void *ptr)
+{
+   if (!dev->instance->knl->bo_init_userptr)
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   VkResult result = dev->instance->knl->bo_init_userptr(dev, bo, size, ptr);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (!(*bo)->unique_id)
+      (*bo)->unique_id = (*bo)->gem_handle;
+
+   return VK_SUCCESS;
+}
+
+VkResult
 tu_bo_init_dmabuf(struct tu_device *dev,
                   struct tu_bo **bo,
                   uint64_t size,

@@ -500,6 +500,82 @@ kgsl_bo_init_dmabuf(struct tu_device *dev,
    return VK_SUCCESS;
 }
 
+/* VK_EXT_external_memory_host: KGSL maps the application's own pages for the GPU
+ * (KGSL_USER_MEM_TYPE_ADDR). The kernel keeps them pinned while the object exists.
+ * An import that KGSL did not map I/O-coherent is refused (KGSL drops the flag
+ * quietly on an MMU without I/O coherence), so CPU and GPU see each other's writes
+ * without cache maintenance. The mapping stays the application's: neither
+ * vkUnmapMemory (never_unmap) nor freeing the object (host_ptr) unmaps it.
+ *
+ * priv_len is the size on purpose: for user-address imports KGSL reads it as the
+ * length of the range to map.
+ */
+static VkResult
+kgsl_bo_init_userptr(struct tu_device *dev,
+                     struct tu_bo **out_bo,
+                     uint64_t size,
+                     void *ptr)
+{
+   struct kgsl_gpuobj_import_useraddr import_addr = {
+      .virtaddr = reinterpret_cast<uintptr_t>(ptr),
+   };
+   struct kgsl_gpuobj_import req = {
+      .priv = reinterpret_cast<uintptr_t>(&import_addr),
+      .priv_len = size,
+      .flags = ((uint64_t) KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT) |
+               KGSL_MEMFLAGS_IOCOHERENT,
+      .type = KGSL_USER_MEM_TYPE_ADDR,
+   };
+
+   int ret = safe_ioctl(dev->physical_device->local_fd,
+                        IOCTL_KGSL_GPUOBJ_IMPORT, &req);
+   if (ret)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Failed to import host memory (%s)\n", strerror(errno));
+
+   struct kgsl_gpuobj_info info_req = {
+      .id = req.id,
+   };
+
+   ret = safe_ioctl(dev->physical_device->local_fd,
+                    IOCTL_KGSL_GPUOBJ_INFO, &info_req);
+   if (ret || !(info_req.flags & KGSL_MEMFLAGS_IOCOHERENT)) {
+      const int err = errno;
+      struct kgsl_gpumem_free_id free_req = {
+         .id = req.id,
+      };
+      safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_FREE_ID,
+                 &free_req);
+
+      if (ret)
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "Failed to get host memory info (%s)\n", strerror(err));
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Host memory import is not I/O-coherent\n");
+   }
+
+   struct tu_bo* bo = tu_device_lookup_bo(dev, req.id);
+   assert(bo && bo->gem_handle == 0);
+
+   *bo = (struct tu_bo) {
+      .gem_handle = req.id,
+      .size = info_req.size,
+      .iova = info_req.gpuaddr,
+      .map = ptr,
+      .name = tu_debug_bos_add(dev, info_req.size, "host"),
+      .refcnt = 1,
+      .shared_fd = -1,
+      .never_unmap = true,
+      .host_ptr = true,
+   };
+
+   tu_dump_bo_init(dev, bo);
+
+   *out_bo = bo;
+
+   return VK_SUCCESS;
+}
+
 static int
 kgsl_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
 {
@@ -547,7 +623,7 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
    tu_debug_bos_del(dev, bo);
    tu_dump_bo_del(dev, bo);
 
-   if (bo->map) {
+   if (bo->map && !bo->host_ptr) {
       TU_RMV(bo_unmap, dev, bo);
       munmap(bo->map, bo->size);
    }
@@ -2075,6 +2151,7 @@ static const struct tu_knl kgsl_knl_funcs = {
       .submitqueue_close = kgsl_submitqueue_close,
       .bo_init = kgsl_bo_init,
       .bo_init_dmabuf = kgsl_bo_init_dmabuf,
+      .bo_init_userptr = kgsl_bo_init_userptr,
       .bo_export_dmabuf = kgsl_bo_export_dmabuf,
       .bo_map = kgsl_bo_map,
       .bo_allow_dump = kgsl_bo_allow_dump,

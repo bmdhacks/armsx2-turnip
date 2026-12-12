@@ -63,6 +63,10 @@ struct tu_bo {
    bool never_unmap : 1;
    bool cached_non_coherent : 1;
    bool lazy : 1;
+   /* The memory belongs to the application (VK_EXT_external_memory_host): freeing the
+    * BO must not unmap it (never_unmap covers vkUnmapMemory; kgsl_bo_finish checks this)
+    */
+   bool host_ptr : 1;
 
    bool dump;
 
@@ -154,6 +158,9 @@ struct tu_knl {
                               uint64_t size, uint64_t align,
                               enum tu_bo_alloc_flags flags, int prime_fd);
    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
+   /* Optional: wrap application memory for the GPU (VK_EXT_external_memory_host) */
+   VkResult (*bo_init_userptr)(struct tu_device *dev, struct tu_bo **out_bo,
+                               uint64_t size, void *ptr);
    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
    void (*bo_allow_dump)(struct tu_device *dev, struct tu_bo *bo);
@@ -225,6 +232,10 @@ tu_bo_init_new(struct tu_device *dev, struct vk_object_base *base,
          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
       flags, NULL, name);
 }
+
+VkResult
+tu_bo_init_userptr(struct tu_device *dev, struct tu_bo **bo, uint64_t size,
+                   void *ptr);
 
 VkResult
 tu_bo_init_dmabuf(struct tu_device *dev,
