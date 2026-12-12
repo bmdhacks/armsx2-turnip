@@ -1310,6 +1310,17 @@ bi_register_allocate(bi_context *ctx)
          bi_print_shader(ctx, stderr);
       }
       unsigned register_demand = bi_calc_register_demand(ctx);
+      /*
+       * Bifrost v7 doubles thread occupancy in 32-register mode. For a
+       * compute shader using shared memory, extra resident workgroups can
+       * make progress while a workgroup waits at a barrier. Limit the
+       * extra spill pressure to shaders just above the occupancy boundary.
+       */
+      if (ctx->arch == 7 && mesa_shader_stage_is_compute(ctx->nir->info.stage) &&
+          ctx->nir->info.shared_size && !spill_count &&
+          register_demand <= 40)
+         regs_to_use = MIN2(regs_to_use, 32);
+
       if (register_demand > regs_to_use) {
          /* spill registers if we can */
          if (ctx->inputs->is_blend)
