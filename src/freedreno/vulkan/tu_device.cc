@@ -28,6 +28,7 @@
 #include "util/driconf.h"
 #include "util/hex.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_process.h"
@@ -2197,6 +2198,30 @@ tu_get_system_heap_size(struct tu_physical_device *physical_device)
    return available_ram;
 }
 
+/* MemAvailable, read from /proc/meminfo at most every 100 ms. VMA asks for
+ * the budget on every vmaSetCurrentFrameIndex, which ARMSX2 calls for every
+ * command buffer; each read is an open, read and close of /proc/meminfo,
+ * 60 to 90 us on the Adreno 613 and 722 phones.
+ */
+static bool
+tu_get_available_system_memory(struct tu_physical_device *physical_device,
+                               uint64_t *available)
+{
+   const uint64_t now = os_time_get_nano();
+   const uint64_t at = p_atomic_read(&physical_device->mem_available_at);
+   if (at && now - at < 100000000ull) {
+      *available = p_atomic_read(&physical_device->mem_available);
+      return true;
+   }
+
+   if (!os_get_available_system_memory(available))
+      return false;
+
+   p_atomic_set(&physical_device->mem_available, *available);
+   p_atomic_set(&physical_device->mem_available_at, now);
+   return true;
+}
+
 static inline VkDeviceSize
 tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_used)
 {
@@ -2208,9 +2233,14 @@ tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_u
     */
    const float percent = 0.9f;
 
-   return vk_physical_device_heap_budget_from_system(&physical_device->vk,
-                                                     percent, heap_size,
-                                                     heap_used);
+   uint64_t available;
+   if (!tu_get_available_system_memory(physical_device, &available)) {
+      mesa_loge("tu: failed to query available system memory");
+      return 0;
+   }
+
+   return vk_physical_device_heap_budget(available, percent, heap_size,
+                                         heap_used);
 }
 
 VKAPI_ATTR void VKAPI_CALL

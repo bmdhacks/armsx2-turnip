@@ -188,6 +188,9 @@ struct tu_physical_device
    struct tu_memory_heap heap;
    /* Heap usage, shared with other instances using the same device */
    struct vk_memory_budget *memory_budget;
+   /* The last MemAvailable read and when (os_time_get_nano), for the budget */
+   uint64_t mem_available;
+   uint64_t mem_available_at;
 
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_type;
