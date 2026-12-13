@@ -9,6 +9,8 @@
 #include "compiler/nir/nir_builder.h"
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
+#include "nir_range_analysis.h"
+#include "util/hash_table.h"
 #include "util/perf/cpu_trace.h"
 #include <sys/stat.h>
 
@@ -844,6 +846,56 @@ static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
 static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
 static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
 
+static bool
+bi_split_aligned_offset(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_u2u64 || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar sum = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+   if (sum.def->bit_size != 32 || !nir_scalar_is_alu(sum) ||
+       nir_scalar_alu_op(sum) != nir_op_iadd)
+      return false;
+
+   nir_scalar base = nir_scalar_chase_alu_src(sum, 0);
+   nir_scalar offset = nir_scalar_chase_alu_src(sum, 1);
+   if (nir_scalar_is_const(base)) {
+      nir_scalar temporary = base;
+      base = offset;
+      offset = temporary;
+   }
+   if (!nir_scalar_is_const(offset) || nir_scalar_is_const(base))
+      return false;
+
+   struct hash_table *lsb_cache = data;
+   unsigned lsb_zero = MIN2(nir_def_num_lsb_zero(lsb_cache, base), 31);
+   uint32_t mask = (UINT32_C(1) << lsb_zero) - 1;
+   uint32_t constant = nir_scalar_as_uint(offset);
+   uint32_t tail = constant & mask;
+   if (!tail)
+      return false;
+
+   /* An aligned 32-bit sum can wrap, but adding the low bits afterwards
+    * cannot. The vectorizer can now compare offsets within the aligned span. */
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *aligned = nir_iadd_imm(b, nir_channel(b, base.def, base.comp),
+                                 constant & ~mask);
+   nir_def *wide = nir_iadd_imm(b, nir_u2u64(b, aligned), tail);
+   nir_def_rewrite_uses(&alu->def, wide);
+   return true;
+}
+
+static bool
+bi_split_aligned_offsets(nir_shader *nir)
+{
+   struct hash_table lsb_cache;
+   _mesa_pointer_hash_table_init(&lsb_cache, NULL);
+   bool progress = nir_shader_alu_pass(nir, bi_split_aligned_offset,
+                                       nir_metadata_control_flow, &lsb_cache);
+   _mesa_hash_table_fini(&lsb_cache, NULL);
+   return progress;
+}
+
 void
 bifrost_postprocess_nir(nir_shader *nir,
                         const struct pan_compile_inputs *inputs,
@@ -978,6 +1030,21 @@ bifrost_postprocess_nir(nir_shader *nir,
    /* Only allow vectorization of SSBOs when no robustness2 is configured */
    if (!(inputs->robust_modes & nir_var_mem_ssbo))
       vectorize_opts.modes |= nir_var_mem_ssbo;
+
+   if (mem.word_aligned_global_loads && nir->info.stage == MESA_SHADER_COMPUTE) {
+      /* Expose adjacent words inside a zero-extended, aligned 32-bit
+       * offset before combining global loads. */
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_cse);
+      bool split_offsets = false;
+      NIR_PASS(split_offsets, nir, bi_split_aligned_offsets);
+      if (split_offsets) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vectorize_opts);
 
