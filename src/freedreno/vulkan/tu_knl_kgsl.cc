@@ -16,6 +16,7 @@
 #include "ion/ion_4.19.h"
 #include "msm_kgsl.h"
 
+#include "util/detect_arch.h"
 #include "util/libsync.h"
 #include "util/os_file.h"
 #include "util/timespec.h"
@@ -509,7 +510,22 @@ kgsl_bo_init_dmabuf(struct tu_device *dev,
  *
  * priv_len is the size on purpose: for user-address imports KGSL reads it as the
  * length of the range to map.
+ *
+ * Android tags heap pointers in the top byte (bionic heap tagging on aarch64's
+ * top-byte-ignore), so memory from malloc arrives as 0xb4... KGSL looks the
+ * address up as given and fails such an import with EFAULT. It gets the address
+ * without the tag; the CPU mapping keeps the application's pointer unchanged.
  */
+static uint64_t
+kgsl_untagged_addr(const void *ptr)
+{
+   uint64_t addr = reinterpret_cast<uintptr_t>(ptr);
+#if DETECT_ARCH_AARCH64
+   addr &= (UINT64_C(1) << 56) - 1;
+#endif
+   return addr;
+}
+
 static VkResult
 kgsl_bo_init_userptr(struct tu_device *dev,
                      struct tu_bo **out_bo,
@@ -517,7 +533,7 @@ kgsl_bo_init_userptr(struct tu_device *dev,
                      void *ptr)
 {
    struct kgsl_gpuobj_import_useraddr import_addr = {
-      .virtaddr = reinterpret_cast<uintptr_t>(ptr),
+      .virtaddr = kgsl_untagged_addr(ptr),
    };
    struct kgsl_gpuobj_import req = {
       .priv = reinterpret_cast<uintptr_t>(&import_addr),
