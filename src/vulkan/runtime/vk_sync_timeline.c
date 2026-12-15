@@ -507,17 +507,29 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
                              enum vk_sync_wait_flags wait_flags,
                              uint64_t abs_timeout_ns)
 {
-   struct timespec abs_timeout_ts;
-   timespec_from_nsec(&abs_timeout_ts, abs_timeout_ns);
-
    /* Wait on the queue_submit condition variable until the timeline has a
     * time point pending that's at least as high as wait_value.
+    *
+    * If the submit that signals it fails, nobody installs the point and
+    * nobody wakes us, so look for a lost device once a second.
     */
    while (state->highest_pending < wait_value) {
+      uint64_t wake_ns = abs_timeout_ns;
+      if (abs_timeout_ns != 0)
+         wake_ns = MIN2(wake_ns, os_time_get_absolute_timeout(1000000000));
+
+      struct timespec wake_ts;
+      timespec_from_nsec(&wake_ts, wake_ns);
+
       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
-                                          &abs_timeout_ts);
-      if (ret == thrd_timedout)
-         return VK_TIMEOUT;
+                                          &wake_ts);
+      if (ret == thrd_timedout) {
+         if (wake_ns == abs_timeout_ns)
+            return VK_TIMEOUT;
+         if (vk_device_is_lost(device))
+            return VK_ERROR_DEVICE_LOST;
+         continue;
+      }
 
       if (ret != thrd_success)
          return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_timedwait failed");
