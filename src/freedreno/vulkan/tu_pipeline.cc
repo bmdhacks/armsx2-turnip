@@ -1819,6 +1819,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
         stage < ARRAY_SIZE(keys); stage = static_cast<mesa_shader_stage>(stage + 1)) {
       keys[stage].version =
          builder->device->instance->drirc.misc.override_graphics_shader_version;
+      keys[stage].multi_queue = tu_device_has_multi_queue(builder->device);
 
       const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *subgroup_info = NULL;
       if (stage_infos[stage])
@@ -5707,6 +5708,7 @@ tu_compute_pipeline_create(VkDevice device,
 
    struct tu_shader_key key = { };
    key.version = dev->instance->drirc.misc.override_compute_shader_version;
+   key.multi_queue = tu_device_has_multi_queue(dev);
    bool allow_varying_subgroup_size =
       (stage_info->flags &
        VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT);

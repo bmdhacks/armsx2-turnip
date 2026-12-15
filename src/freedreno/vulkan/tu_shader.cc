@@ -3563,7 +3563,11 @@ tu_lower_nir(struct tu_device *dev,
     * dEQP-VK.memory_model.message_passing.ext.u32.coherent.fence_atomic.atomicwrite.device.payload_local.image.guard_local.buffer.vert
     */
 
-   NIR_PASS(_, nir, nir_opt_acquire_release_barriers, SCOPE_QUEUE_FAMILY);
+   /* A barrier at queue-family scope also orders against the other queues of
+    * the family.
+    */
+   NIR_PASS(_, nir, nir_opt_acquire_release_barriers,
+            key->multi_queue ? SCOPE_WORKGROUP : SCOPE_QUEUE_FAMILY);
 
    /* This needs to happen before multiview lowering which rewrites store
     * instructions of the position variable, so that we can just rewrite one

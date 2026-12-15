@@ -560,6 +560,15 @@ struct tu_device
 };
 VK_DEFINE_HANDLE_CASTS(tu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 
+/* Whether the application created more than one queue in the graphics
+ * family, emulated queues included.
+ */
+static inline bool
+tu_device_has_multi_queue(const struct tu_device *dev)
+{
+   return dev->queue_count[TU_QUEUE_GENERAL] > 1;
+}
+
 template <chip_range_support>
 struct TU_TESS;
 

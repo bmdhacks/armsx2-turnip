@@ -1693,8 +1693,9 @@ static const struct vk_pipeline_cache_object_ops *const cache_import_ops[] = {
    NULL,
 };
 
-/* Note if we introduce more queues in a family that we may need to reduce the max
- * scope in our nir_opt_acquire_release_barriers() call.  See
+/* With more than one queue in the graphics family the max scope of our
+ * nir_opt_acquire_release_barriers() call is lower, see
+ * tu_shader_key::multi_queue and
  * https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/33504#note_2807879
  */
 static const VkQueueFamilyProperties tu_gfx_queue_family_properties = {
