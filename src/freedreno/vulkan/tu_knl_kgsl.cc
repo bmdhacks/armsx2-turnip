@@ -888,7 +888,7 @@ kgsl_syncobj_reset(struct kgsl_syncobj *s)
       assert(ret == 0);
    }
 
-   s->state = KGSL_SYNCOBJ_STATE_UNSIGNALED;
+   p_atomic_set(&s->state, KGSL_SYNCOBJ_STATE_UNSIGNALED);
    s->timestamp = UINT32_MAX;
    s->fd = -1;
 }
