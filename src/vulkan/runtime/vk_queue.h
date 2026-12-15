@@ -304,6 +304,30 @@ struct vk_queue_submit {
    bool is_protected;
 };
 
+/** Returns true if signal `i` is a time point of an emulated timeline
+ *
+ * Only before vk_queue_submit_install_points().
+ */
+static inline bool
+vk_queue_submit_signals_point(const struct vk_queue_submit *submit, uint32_t i)
+{
+   return submit->_signal_points != NULL && submit->_signal_points[i] != NULL;
+}
+
+/** Makes the time points this submit signals visible to waiters
+ *
+ * The runtime does this after driver_submit(). By then another thread may
+ * have seen a fence or a binary semaphore of the same submit signaled, and
+ * the timeline must not be behind them: the application may read its value,
+ * or signal the next one, which would then be installed first. A driver
+ * whose sync objects are signaled on the CPU inside driver_submit() has to
+ * call this itself, after it has signaled the time points' sync objects and
+ * before any other.
+ */
+void
+vk_queue_submit_install_points(struct vk_queue *queue,
+                               struct vk_queue_submit *submit);
+
 static inline bool
 vk_queue_submit_has_bind(const struct vk_queue_submit *submit)
 {

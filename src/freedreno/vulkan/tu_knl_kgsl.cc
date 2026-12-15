@@ -1680,11 +1680,12 @@ struct tu_kgsl_queue_submit {
    struct tu_sparse_vma *cur_vma;
    unsigned cur_vma_range_start;
 
-   /* Set when the commands reached the kernel. kgsl_queue_resolve_signals()
-    * gives the signal sync objects this timestamp.
+   /* Set when the submit succeeded: what kgsl_queue_resolve_signals() gives
+    * the signal sync objects. They cannot share an FD, so for an FD payload
+    * signal_fds has one for each of them.
     */
-   bool signal_pending;
-   uint32_t signal_timestamp;
+   struct kgsl_syncobj signal_payload;
+   struct util_dynarray signal_fds;
 };
 
 static void *
@@ -1701,9 +1702,14 @@ kgsl_submit_finish(struct tu_device *device,
    struct tu_kgsl_queue_submit *submit =
       static_cast<struct tu_kgsl_queue_submit *>(_submit);
 
+   /* Left over only when the submit failed. */
+   util_dynarray_foreach (&submit->signal_fds, int, fd)
+      close(*fd);
+
    util_dynarray_fini(&submit->commands);
    util_dynarray_fini(&submit->ranges);
    util_dynarray_fini(&submit->bind_cmds);
+   util_dynarray_fini(&submit->signal_fds);
    vk_free(&device->vk.alloc, submit);
 }
 
@@ -1844,36 +1850,24 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
       assert(wait_sync.state !=
              KGSL_SYNCOBJ_STATE_UNSIGNALED); // Would wait forever
 
-      if (signal_count == 1) {
-         /* Move instead of duplicating the syncobj, as we don't need to
-          * keep the original one around.
-          */
-         struct kgsl_syncobj *signal_sync =
-            &container_of(signals[0].sync, struct vk_kgsl_syncobj, vk)
-                ->syncobj;
-
-         kgsl_syncobj_resolve(signal_sync, &wait_sync);
-      } else {
-         struct kgsl_syncobj copies[signal_count];
+      if (wait_sync.state == KGSL_SYNCOBJ_STATE_FD) {
+         /* The last signal takes the original, the others a duplicate. */
          for (uint32_t i = 0; i < signal_count; i++) {
-            result = kgsl_syncobj_dup(queue->device, &wait_sync, &copies[i]);
-            if (result != VK_SUCCESS) {
-               for (uint32_t j = 0; j < i; j++)
-                  kgsl_syncobj_destroy(&copies[j]);
-               kgsl_syncobj_destroy(&wait_sync);
-               return result;
+            int fd = wait_sync.fd;
+            if (i + 1 < signal_count) {
+               fd = os_dupfd_cloexec(wait_sync.fd);
+               if (fd < 0) {
+                  result = kgsl_sync_error(queue->device, "sync FD duplication", errno);
+                  kgsl_syncobj_destroy(&wait_sync);
+                  return result;
+               }
             }
+            util_dynarray_append(&submit->signal_fds, fd);
          }
-         for (uint32_t i = 0; i < signal_count; i++) {
-            struct kgsl_syncobj *signal_sync =
-               &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
-                   ->syncobj;
-            kgsl_syncobj_resolve(signal_sync, &copies[i]);
-         }
-         kgsl_syncobj_destroy(&wait_sync);
+         if (signal_count == 0)
+            close(wait_sync.fd);
       }
-
-      kgsl_syncobj_destroy(&last_submit_sync);
+      submit->signal_payload = wait_sync;
 
       return VK_SUCCESS;
    }
@@ -2058,8 +2052,12 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
 
    p_atomic_set(&queue->fence, timestamp);
 
-   submit->signal_pending = true;
-   submit->signal_timestamp = timestamp;
+   submit->signal_payload = (struct kgsl_syncobj) {
+      .state = KGSL_SYNCOBJ_STATE_TS,
+      .queue = queue,
+      .timestamp = timestamp,
+      .fd = -1,
+   };
 
 fail_submit:
    if (result != VK_SUCCESS && u_trace_submission_data && !profiling_submitted) {
@@ -2073,37 +2071,52 @@ fail_submit:
    return result;
 }
 
+static void
+kgsl_resolve_signal(struct tu_kgsl_queue_submit *submit,
+                    struct vk_queue_submit *vk_submit, uint32_t i)
+{
+   struct kgsl_syncobj payload = submit->signal_payload;
+   if (payload.state == KGSL_SYNCOBJ_STATE_FD)
+      payload.fd = *util_dynarray_element(&submit->signal_fds, int, i);
+
+   kgsl_syncobj_resolve(&container_of(vk_submit->signals[i].sync,
+                                      struct vk_kgsl_syncobj, vk)->syncobj,
+                        &payload);
+}
+
 /* Runs after the u_trace flush in queue_submit(), which reads the command
  * buffers' trace: once a fence of the submit is resolved and signalled, the
  * application may free them.
+ *
+ * Other threads see a sync object signalled as soon as it is resolved, so
+ * the time points go first (see vk_queue_submit_install_points()). This
+ * takes the timelines' mutexes under submit_mutex, so nothing that runs with
+ * a timeline's mutex held may take submit_mutex. The runtime calls us that
+ * way to poll time points. With a zero timeout kgsl_syncobj_wait_pending()
+ * returns before it locks, and kgsl_wake_on_device_lost() never locks.
  */
 static void
 kgsl_queue_resolve_signals(struct tu_queue *queue, void *_submit,
-                           struct vk_sync_signal *signals,
-                           uint32_t signal_count)
+                           struct vk_queue_submit *vk_submit)
 {
    struct tu_kgsl_queue_submit *submit =
       static_cast<struct tu_kgsl_queue_submit *>(_submit);
 
-   /* A submit without commands has no trace and was resolved in
-    * kgsl_queue_submit().
-    */
-   if (!submit->signal_pending)
-      return;
-
-   const struct kgsl_syncobj submit_sync = {
-      .state = KGSL_SYNCOBJ_STATE_TS,
-      .queue = queue,
-      .timestamp = submit->signal_timestamp,
-      .fd = -1,
-   };
-
-   for (uint32_t i = 0; i < signal_count; i++) {
-      struct kgsl_syncobj *signal_sync =
-         &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
-             ->syncobj;
-      kgsl_syncobj_resolve(signal_sync, &submit_sync);
+   bool is_point[vk_submit->signal_count + 1];
+   for (uint32_t i = 0; i < vk_submit->signal_count; i++) {
+      is_point[i] = vk_queue_submit_signals_point(vk_submit, i);
+      if (is_point[i])
+         kgsl_resolve_signal(submit, vk_submit, i);
    }
+
+   vk_queue_submit_install_points(&queue->vk, vk_submit);
+
+   for (uint32_t i = 0; i < vk_submit->signal_count; i++) {
+      if (!is_point[i])
+         kgsl_resolve_signal(submit, vk_submit, i);
+   }
+
+   util_dynarray_clear(&submit->signal_fds);
 }
 
 static int

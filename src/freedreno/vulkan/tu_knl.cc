@@ -377,12 +377,11 @@ tu_queue_submit(struct tu_queue *queue, void *submit,
 
 void
 tu_queue_resolve_signals(struct tu_queue *queue, void *submit,
-                         struct vk_sync_signal *signals,
-                         uint32_t signal_count)
+                         struct vk_queue_submit *vk_submit)
 {
    const struct tu_knl *knl = queue->device->instance->knl;
    if (knl->queue_resolve_signals)
-      knl->queue_resolve_signals(queue, submit, signals, signal_count);
+      knl->queue_resolve_signals(queue, submit, vk_submit);
 }
 
 /**

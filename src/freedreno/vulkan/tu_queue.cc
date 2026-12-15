@@ -422,8 +422,7 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    if (result == VK_SUCCESS) {
       device->submit_count++;
-      tu_queue_resolve_signals(queue, submit, vk_submit->signals,
-                               vk_submit->signal_count);
+      tu_queue_resolve_signals(queue, submit, vk_submit);
    }
 
    queue_submit_unlock(queue, result);
@@ -625,8 +624,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    device->submit_count++;
 
-   tu_queue_resolve_signals(queue, submit, vk_submit->signals,
-                            vk_submit->signal_count);
+   tu_queue_resolve_signals(queue, submit, vk_submit);
    queue_submit_unlock(queue, VK_SUCCESS);
 
    u_trace_context_process(&device->trace_context, false);

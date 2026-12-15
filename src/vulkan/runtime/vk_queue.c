@@ -609,6 +609,25 @@ vk_queue_drain(struct vk_queue *queue)
    return result;
 }
 
+void
+vk_queue_submit_install_points(struct vk_queue *queue,
+                               struct vk_queue_submit *submit)
+{
+   if (submit->_signal_points == NULL)
+      return;
+
+   for (uint32_t i = 0; i < submit->signal_count; i++) {
+      if (submit->_signal_points[i] == NULL)
+         continue;
+
+      vk_sync_timeline_point_install(queue->base.device,
+                                     submit->_signal_points[i]);
+
+      /* Installing the point consumes our reference */
+      submit->_signal_points[i] = NULL;
+   }
+}
+
 static VkResult
 vk_queue_submit_final(struct vk_queue *queue,
                       struct vk_queue_submit *submit)
@@ -685,18 +704,7 @@ vk_queue_submit_final(struct vk_queue *queue,
    if (unlikely(result != VK_SUCCESS))
       return result;
 
-   if (submit->_signal_points) {
-      for (uint32_t i = 0; i < submit->signal_count; i++) {
-         if (submit->_signal_points[i] == NULL)
-            continue;
-
-         vk_sync_timeline_point_install(queue->base.device,
-                                        submit->_signal_points[i]);
-
-         /* Installing the point consumes our reference */
-         submit->_signal_points[i] = NULL;
-      }
-   }
+   vk_queue_submit_install_points(queue, submit);
 
    return VK_SUCCESS;
 }
