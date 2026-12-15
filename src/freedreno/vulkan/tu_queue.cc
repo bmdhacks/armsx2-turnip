@@ -339,6 +339,27 @@ resolve_cb_control_patchpoints(struct tu_queue *queue,
    return VK_SUCCESS;
 }
 
+/* Leaves submit_mutex at the end of a submit and wakes the threads that wait
+ * on timeline_cond for a sync object of this submit to be resolved.
+ *
+ * With threaded submit a failed submit resolves nothing and the queue thread
+ * stops, so those threads would sleep forever. The runtime marks the queue
+ * lost only after we return; do it here, under the mutex, so that every
+ * waiter either sees the lost device before it sleeps or is woken after.
+ */
+static void
+queue_submit_unlock(struct tu_queue *queue, VkResult result)
+{
+   struct tu_device *device = queue->device;
+
+   if (result != VK_SUCCESS &&
+       device->vk.submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+      vk_queue_set_lost(&queue->vk, "queue submit failed: %d", result);
+
+   mtx_unlock(&device->submit_mutex);
+   u_cnd_monotonic_broadcast(&device->timeline_cond);
+}
+
 static VkResult
 queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 {
@@ -348,8 +369,10 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    mtx_lock(&device->submit_mutex);
 
    void *submit = tu_submit_create(device);
-   if (!submit)
+   if (!submit) {
+      queue_submit_unlock(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
@@ -397,17 +420,11 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       vk_submit->signals, vk_submit->signal_count,
                       NULL);
 
-   if (result != VK_SUCCESS) {
-      mtx_unlock(&device->submit_mutex);
-      goto out;
-   }
+   if (result == VK_SUCCESS)
+      device->submit_count++;
 
-   device->submit_count++;
+   queue_submit_unlock(queue, result);
 
-   mtx_unlock(&device->submit_mutex);
-   u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
-
-out:
    tu_submit_finish(device, submit);
 
    return result;
@@ -444,8 +461,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    VkResult result =
       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      queue_submit_unlock(queue, result);
       return result;
+   }
 
    bool has_trace_points = false;
    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
@@ -458,19 +477,26 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
 
    void *submit = tu_submit_create(device);
-   if (!submit)
+   if (!submit) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      queue_submit_unlock(queue, result);
       goto fail_create_submit;
+   }
 
    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
                                            cmd_buffers, cmdbuf_count);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      queue_submit_unlock(queue, result);
       goto out;
+   }
 
    result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
                                            cmd_buffers, cmdbuf_count);
 
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      queue_submit_unlock(queue, result);
       goto out;
+   }
 
    if (has_trace_points) {
       tu_u_trace_submission_data_create(
@@ -567,7 +593,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       u_trace_submission_data);
 
    if (result != VK_SUCCESS) {
-      mtx_unlock(&device->submit_mutex);
+      queue_submit_unlock(queue, result);
       goto out;
    }
 
@@ -596,8 +622,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    device->submit_count++;
 
-   mtx_unlock(&device->submit_mutex);
-   u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
+   queue_submit_unlock(queue, VK_SUCCESS);
 
    u_trace_context_process(&device->trace_context, false);
 

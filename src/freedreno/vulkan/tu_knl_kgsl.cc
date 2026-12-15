@@ -857,7 +857,12 @@ enum kgsl_syncobj_state {
 struct kgsl_syncobj
 {
    struct vk_object_base base;
-   enum kgsl_syncobj_state state;
+
+   /* enum kgsl_syncobj_state. In threaded submit mode the queue thread
+    * resolves a sync object while other threads wait on it: `state` is read
+    * and written atomically, see kgsl_syncobj_resolve().
+    */
+   int state;
 
    struct tu_queue *queue;
    uint32_t timestamp;
@@ -904,6 +909,43 @@ kgsl_sync_error(struct tu_device *device, const char *operation, int error)
       result = VK_ERROR_TOO_MANY_OBJECTS;
 
    return vk_errorf(device, result, "KGSL %s failed: %s", operation, strerror(error));
+}
+
+/* Gives `s` the payload of `payload` and takes ownership of its FD. This is
+ * how a submit signals a sync object, and with threaded submit it runs on the
+ * queue thread, under submit_mutex. `state` is stored last, so a thread that
+ * reads a resolved state without the mutex also reads the fields that belong
+ * to it.
+ */
+static void
+kgsl_syncobj_resolve(struct kgsl_syncobj *s, const struct kgsl_syncobj *payload)
+{
+   kgsl_syncobj_reset(s);
+   s->queue = payload->queue;
+   s->timestamp = payload->timestamp;
+   s->fd = payload->fd;
+   p_atomic_set(&s->state, payload->state);
+}
+
+/* A copy of `s` that a concurrent kgsl_syncobj_resolve() cannot change. The
+ * copy does not own the FD.
+ */
+static struct kgsl_syncobj
+kgsl_syncobj_snapshot(const struct kgsl_syncobj *s)
+{
+   struct kgsl_syncobj copy;
+   kgsl_syncobj_init(&copy, false);
+   copy.queue = NULL;
+
+   const int state = p_atomic_read(&s->state);
+   if (state != KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+      copy.queue = s->queue;
+      copy.timestamp = s->timestamp;
+      copy.fd = s->fd;
+      copy.state = state;
+   }
+
+   return copy;
 }
 
 static VkResult
@@ -1054,44 +1096,86 @@ kgsl_queue_wait_fence(struct tu_queue *queue, uint32_t fence,
    return wait_timestamp_safe(queue->device, queue->msm_queue_id, fence, abs_timeout_ns);
 }
 
-static VkResult
-kgsl_syncobj_wait(struct tu_device *device,
-                  struct kgsl_syncobj *s,
-                  uint64_t abs_timeout_ns)
+static uint32_t
+kgsl_syncobj_count_resolved(struct kgsl_syncobj *const *syncobjs, uint32_t count)
 {
-   if (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
-      /* If this syncobj is unsignaled we need to wait for it to resolve to a
-       * valid syncobj prior to letting the rest of the wait continue, this
-       * avoids needing kernel support for wait-before-signal semantics.
-       */
+   uint32_t resolved = 0;
+   for (uint32_t i = 0; i < count; i++) {
+      if (p_atomic_read(&syncobjs[i]->state) != KGSL_SYNCOBJ_STATE_UNSIGNALED)
+         resolved++;
+   }
+   return resolved;
+}
 
-      if (abs_timeout_ns == 0)
-         return VK_TIMEOUT; // If this is a simple poll then we can return early
+/* Waits until all of the sync objects, or one of them with `wait_any`, have
+ * left the UNSIGNALED state: the submit that signals them has reached the
+ * kernel. This is VK_SYNC_WAIT_PENDING, and it is what gives us
+ * wait-before-signal without kernel support.
+ *
+ * A submit that fails resolves nothing. With threaded submit the queue thread
+ * marks the device lost and wakes us (see tu_queue.cc), so a lost device ends
+ * the wait.
+ */
+static VkResult
+kgsl_syncobj_wait_pending(struct tu_device *device,
+                          struct kgsl_syncobj *const *syncobjs,
+                          uint32_t count,
+                          bool wait_any,
+                          uint64_t abs_timeout_ns)
+{
+   const uint32_t needed = wait_any ? MIN2(count, 1) : count;
 
-      mtx_lock(&device->submit_mutex);
-      struct timespec abstime;
-      timespec_from_nsec(&abstime, abs_timeout_ns);
+   if (kgsl_syncobj_count_resolved(syncobjs, count) >= needed)
+      return VK_SUCCESS;
 
-      while (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
-         int ret;
-         if (abs_timeout_ns == UINT64_MAX) {
-            ret = u_cnd_monotonic_wait(&device->timeline_cond,
-                                       &device->submit_mutex);
-         } else {
-            ret = u_cnd_monotonic_timedwait(&device->timeline_cond,
-                                            &device->submit_mutex, &abstime);
-         }
-         if (ret != thrd_success) {
-            mtx_unlock(&device->submit_mutex);
-            if (ret == thrd_timedout)
-               return VK_TIMEOUT;
+   if (abs_timeout_ns == 0)
+      return VK_TIMEOUT; // If this is a simple poll then we can return early
 
-            return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL pending sync wait failed: %d", ret);
-         }
+   struct timespec abstime;
+   timespec_from_nsec(&abstime, abs_timeout_ns);
+
+   VkResult result = VK_SUCCESS;
+   mtx_lock(&device->submit_mutex);
+   while (kgsl_syncobj_count_resolved(syncobjs, count) < needed) {
+      if (vk_device_is_lost(&device->vk)) {
+         result = VK_ERROR_DEVICE_LOST;
+         break;
       }
 
-      mtx_unlock(&device->submit_mutex);
+      int ret;
+      if (abs_timeout_ns == UINT64_MAX) {
+         ret = u_cnd_monotonic_wait(&device->timeline_cond,
+                                    &device->submit_mutex);
+      } else {
+         ret = u_cnd_monotonic_timedwait(&device->timeline_cond,
+                                         &device->submit_mutex, &abstime);
+      }
+      if (ret == thrd_timedout) {
+         result = VK_TIMEOUT;
+         break;
+      }
+      if (ret != thrd_success) {
+         result = vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL pending sync wait failed: %d", ret);
+         break;
+      }
    }
+   mtx_unlock(&device->submit_mutex);
+
+   return result;
+}
+
+static VkResult
+kgsl_syncobj_wait(struct tu_device *device,
+                  struct kgsl_syncobj *sync,
+                  uint64_t abs_timeout_ns)
+{
+   VkResult result =
+      kgsl_syncobj_wait_pending(device, &sync, 1, false, abs_timeout_ns);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const struct kgsl_syncobj snapshot = kgsl_syncobj_snapshot(sync);
+   const struct kgsl_syncobj *s = &snapshot;
 
    switch (s->state) {
    case KGSL_SYNCOBJ_STATE_SIGNALED:
@@ -1127,8 +1211,9 @@ kgsl_syncobj_wait(struct tu_device *device,
    for (uint32_t i = 0; i < count && (sync = syncobjs[i]); i++)                                                        \
       if (sync->state == filter)
 
+/* Waits for one of `syncobjs` to signal. None of them is UNSIGNALED. */
 static VkResult
-kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, uint32_t count, uint64_t abs_timeout_ns)
+kgsl_syncobj_wait_any_resolved(struct tu_device* device, struct kgsl_syncobj **syncobjs, uint32_t count, uint64_t abs_timeout_ns)
 {
    if (count == 0)
       return VK_TIMEOUT;
@@ -1257,6 +1342,50 @@ finish:
 }
 
 static VkResult
+kgsl_syncobj_wait_any(struct tu_device *device,
+                      struct kgsl_syncobj **syncobjs,
+                      uint32_t count,
+                      uint64_t abs_timeout_ns)
+{
+   if (count == 0)
+      return VK_TIMEOUT;
+   else if (count == 1)
+      return kgsl_syncobj_wait(device, syncobjs[0], abs_timeout_ns);
+
+   struct kgsl_syncobj snapshots[count];
+   struct kgsl_syncobj *resolved[count];
+
+   while (true) {
+      VkResult result = kgsl_syncobj_wait_pending(device, syncobjs, count,
+                                                  true, abs_timeout_ns);
+      if (result != VK_SUCCESS)
+         return result;
+
+      uint32_t resolved_count = 0;
+      for (uint32_t i = 0; i < count; i++) {
+         snapshots[resolved_count] = kgsl_syncobj_snapshot(syncobjs[i]);
+         if (snapshots[resolved_count].state != KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+            resolved[resolved_count] = &snapshots[resolved_count];
+            resolved_count++;
+         }
+      }
+
+      /* The kernel wait covers only the sync objects that are resolved. One
+       * whose submit is still queued can be the first to signal, so while
+       * any is left, wait a millisecond at a time and look again.
+       */
+      uint64_t slice_ns = abs_timeout_ns;
+      if (resolved_count < count)
+         slice_ns = MIN2(slice_ns, os_time_get_absolute_timeout(1000000));
+
+      result = kgsl_syncobj_wait_any_resolved(device, resolved,
+                                              resolved_count, slice_ns);
+      if (result != VK_TIMEOUT || slice_ns == abs_timeout_ns)
+         return result;
+   }
+}
+
+static VkResult
 kgsl_syncobj_export(struct tu_device *device, struct kgsl_syncobj *s, int *pFd)
 {
    if (!pFd)
@@ -1295,8 +1424,8 @@ kgsl_syncobj_import(struct kgsl_syncobj *s, int fd)
 {
    kgsl_syncobj_reset(s);
    if (fd >= 0) {
-      s->state = KGSL_SYNCOBJ_STATE_FD;
       s->fd = fd;
+      s->state = KGSL_SYNCOBJ_STATE_FD;
    } else {
       s->state = KGSL_SYNCOBJ_STATE_SIGNALED;
    }
@@ -1434,11 +1563,14 @@ vk_kgsl_sync_wait(struct vk_device *_device,
 {
    struct tu_device *device = container_of(_device, struct tu_device, vk);
    struct vk_kgsl_syncobj *s = container_of(sync, struct vk_kgsl_syncobj, vk);
+   struct kgsl_syncobj *syncobj = &s->syncobj;
 
-   if (wait_flags & VK_SYNC_WAIT_PENDING)
-      return VK_SUCCESS;
+   if (wait_flags & VK_SYNC_WAIT_PENDING) {
+      return kgsl_syncobj_wait_pending(device, &syncobj, 1, false,
+                                       abs_timeout_ns);
+   }
 
-   return kgsl_syncobj_wait(device, &s->syncobj, abs_timeout_ns);
+   return kgsl_syncobj_wait(device, syncobj, abs_timeout_ns);
 }
 
 static VkResult
@@ -1450,25 +1582,25 @@ vk_kgsl_sync_wait_many(struct vk_device *_device,
 {
    struct tu_device *device = container_of(_device, struct tu_device, vk);
 
-   if (wait_flags & VK_SYNC_WAIT_PENDING)
-      return VK_SUCCESS;
+   struct kgsl_syncobj *syncobjs[wait_count];
+   for (uint32_t i = 0; i < wait_count; i++) {
+      syncobjs[i] =
+         &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
+   }
+
+   if (wait_flags & VK_SYNC_WAIT_PENDING) {
+      return kgsl_syncobj_wait_pending(device, syncobjs, wait_count,
+                                       wait_flags & VK_SYNC_WAIT_ANY,
+                                       abs_timeout_ns);
+   }
 
    if (wait_flags & VK_SYNC_WAIT_ANY) {
-      struct kgsl_syncobj *syncobjs[wait_count];
-      for (uint32_t i = 0; i < wait_count; i++) {
-         syncobjs[i] =
-            &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
-      }
-
       return kgsl_syncobj_wait_any(device, syncobjs, wait_count,
                                    abs_timeout_ns);
    } else {
       for (uint32_t i = 0; i < wait_count; i++) {
-         struct vk_kgsl_syncobj *s =
-            container_of(waits[i].sync, struct vk_kgsl_syncobj, vk);
-
          VkResult result =
-            kgsl_syncobj_wait(device, &s->syncobj, abs_timeout_ns);
+            kgsl_syncobj_wait(device, syncobjs[i], abs_timeout_ns);
          if (result != VK_SUCCESS)
             return result;
       }
@@ -1695,8 +1827,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
             &container_of(signals[0].sync, struct vk_kgsl_syncobj, vk)
                 ->syncobj;
 
-         kgsl_syncobj_reset(signal_sync);
-         *signal_sync = wait_sync;
+         kgsl_syncobj_resolve(signal_sync, &wait_sync);
       } else {
          struct kgsl_syncobj copies[signal_count];
          for (uint32_t i = 0; i < signal_count; i++) {
@@ -1712,8 +1843,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
             struct kgsl_syncobj *signal_sync =
                &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
                    ->syncobj;
-            kgsl_syncobj_reset(signal_sync);
-            *signal_sync = copies[i];
+            kgsl_syncobj_resolve(signal_sync, &copies[i]);
          }
          kgsl_syncobj_destroy(&wait_sync);
       }
@@ -1907,11 +2037,14 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
       struct kgsl_syncobj *signal_sync =
          &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
              ->syncobj;
+      const struct kgsl_syncobj submit_sync = {
+         .state = KGSL_SYNCOBJ_STATE_TS,
+         .queue = queue,
+         .timestamp = timestamp,
+         .fd = -1,
+      };
 
-      kgsl_syncobj_reset(signal_sync);
-      signal_sync->state = KGSL_SYNCOBJ_STATE_TS;
-      signal_sync->queue = queue;
-      signal_sync->timestamp = timestamp;
+      kgsl_syncobj_resolve(signal_sync, &submit_sync);
    }
 
 fail_submit:
