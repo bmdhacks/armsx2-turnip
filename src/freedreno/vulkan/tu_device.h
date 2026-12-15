@@ -572,6 +572,16 @@ tu_device_has_multi_queue(const struct tu_device *dev)
    return dev->queue_count[TU_QUEUE_GENERAL] > 1;
 }
 
+/* Whether more than one kernel context submits to the graphics family. An
+ * emulated queue uses the context of the real one.
+ */
+static inline bool
+tu_device_has_multi_context(const struct tu_device *dev)
+{
+   return tu_device_has_multi_queue(dev) &&
+          dev->physical_device->emulate_second_queue < 0;
+}
+
 template <chip_range_support>
 struct TU_TESS;
 

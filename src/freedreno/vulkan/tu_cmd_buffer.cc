@@ -3416,6 +3416,13 @@ tu7_emit_concurrent_binning_start(struct tu_cmd_buffer *cmd,
           cmd->state.lrz.image_view &&
           !fdl6_lrz_fc_fully_covered(&cmd->state.lrz.image_view->image->lrz_layout),
           cmd, "partial LRZ fast clear") ||
+       /* BV_WAIT_FOR_BR keeps BV out of the visibility streams that BR still
+        * reads, but only within a context. The streams are shared by all
+        * contexts of the device, and we don't know that every kernel and GMU
+        * firmware syncs BV with BR when it switches between them.
+        */
+       tu7_cb_disable_reason(tu_device_has_multi_context(cmd->device), cmd,
+                             "two graphics contexts") ||
        tu7_cb_disable_reason(!cmd->device->instance->drirc.perf.allow_concurrent_binning, cmd,
                              "globally disabled")) {
      tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
