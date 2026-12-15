@@ -3011,6 +3011,16 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                "vk_device_init failed");
    }
 
+   /* On KGSL, submit from the runtime's queue thread. IOCTL_KGSL_GPU_COMMAND
+    * returns only after the GMU has brought an idle GPU out of inter-frame
+    * power collapse: on the Adreno 722 every submit that finds the GPU
+    * collapsed spends 200 to 500 us in the kernel, against about 30 us when
+    * the GPU is busy. The queue thread waits for that instead of the
+    * application's thread.
+    */
+   if (is_kgsl(physical_device->instance))
+      device->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;
+
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
