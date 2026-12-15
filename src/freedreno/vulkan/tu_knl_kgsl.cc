@@ -1046,18 +1046,16 @@ kgsl_timestamp_error(
 }
 
 /* After a device loss raised outside the queue thread, wakes the threads
- * that sleep in kgsl_syncobj_wait_pending(). They check for the loss under
- * submit_mutex before they sleep, so take it once, as queue_submit_unlock()
- * does. The caller must not hold submit_mutex.
+ * that sleep in kgsl_syncobj_wait_pending(). This does not take submit_mutex,
+ * because a caller may hold a lock that a submit takes under it, such as a
+ * timeline's mutex. A thread that is just about to sleep can therefore miss
+ * the broadcast; it looks for a lost device again within a second.
  */
 static VkResult
 kgsl_wake_on_device_lost(struct tu_device *device, VkResult result)
 {
-   if (result == VK_ERROR_DEVICE_LOST) {
-      mtx_lock(&device->submit_mutex);
-      mtx_unlock(&device->submit_mutex);
+   if (result == VK_ERROR_DEVICE_LOST)
       u_cnd_monotonic_broadcast(&device->timeline_cond);
-   }
 
    return result;
 }
@@ -1148,9 +1146,6 @@ kgsl_syncobj_wait_pending(struct tu_device *device,
    if (abs_timeout_ns == 0)
       return VK_TIMEOUT; // If this is a simple poll then we can return early
 
-   struct timespec abstime;
-   timespec_from_nsec(&abstime, abs_timeout_ns);
-
    VkResult result = VK_SUCCESS;
    mtx_lock(&device->submit_mutex);
    while (kgsl_syncobj_count_resolved(syncobjs, count) < needed) {
@@ -1159,15 +1154,17 @@ kgsl_syncobj_wait_pending(struct tu_device *device,
          break;
       }
 
-      int ret;
-      if (abs_timeout_ns == UINT64_MAX) {
-         ret = u_cnd_monotonic_wait(&device->timeline_cond,
-                                    &device->submit_mutex);
-      } else {
-         ret = u_cnd_monotonic_timedwait(&device->timeline_cond,
-                                         &device->submit_mutex, &abstime);
-      }
+      /* kgsl_wake_on_device_lost() can miss us, so wake once a second. */
+      const uint64_t wake_ns =
+         MIN2(abs_timeout_ns, os_time_get_absolute_timeout(1000000000));
+      struct timespec wake;
+      timespec_from_nsec(&wake, wake_ns);
+
+      int ret = u_cnd_monotonic_timedwait(&device->timeline_cond,
+                                          &device->submit_mutex, &wake);
       if (ret == thrd_timedout) {
+         if (wake_ns != abs_timeout_ns)
+            continue;
          result = VK_TIMEOUT;
          break;
       }
