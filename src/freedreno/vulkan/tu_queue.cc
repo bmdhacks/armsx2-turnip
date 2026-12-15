@@ -627,9 +627,13 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    device->submit_count++;
 
    tu_queue_resolve_signals(queue, submit, vk_submit);
-   queue_submit_unlock(queue, VK_SUCCESS);
 
+   /* Walks and empties the list that u_trace_flush() above appends to, which
+    * all queues share. Returns at once with tracing off.
+    */
    u_trace_context_process(&device->trace_context, false);
+
+   queue_submit_unlock(queue, VK_SUCCESS);
 
 out:
    tu_submit_finish(device, submit);
