@@ -3474,6 +3474,18 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!device)
       return;
 
+   /* A queue thread can still be in queue_submit(), which uses the trace
+    * context, autotune and other state freed below. Join the threads first;
+    * vk_queue_finish() then finds the queues in immediate mode.
+    */
+   for (unsigned i = 0; i < TU_MAX_QUEUE_FAMILIES; i++) {
+      for (int q = device->queue_count[i] - 1; q >= 0; q--) {
+         struct vk_queue *queue = &device->queues[i][q].vk;
+         if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+            vk_queue_stop_submit_thread(queue);
+      }
+   }
+
 #ifdef TU_FASTDRAW_STATS
    {
       static const char *const names[TU_FASTDRAW_DECLINE_COUNT] = {
