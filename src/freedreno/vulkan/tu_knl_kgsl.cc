@@ -51,6 +51,14 @@ safe_ioctl(int fd, unsigned long request, void *arg)
 static int
 kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
 {
+   /* No priority here: every context gets the kernel's default, and contexts
+    * of one priority share a ring, where the GPU runs one whole submit after
+    * the other. Two graphics queues depend on that. All command buffers of a
+    * device use the same scratch memory (most of tu6_global, and the
+    * tessellation, private memory, scratch and visibility stream BOs), and
+    * at different priorities one context could preempt the other while it is
+    * in use.
+    */
    struct kgsl_drawctxt_create req = {
       .flags = KGSL_CONTEXT_SAVE_GMEM |
               KGSL_CONTEXT_NO_GMEM_ALLOC |

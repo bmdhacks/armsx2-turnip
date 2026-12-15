@@ -175,6 +175,9 @@ struct tu_physical_device
    /** Queue family index with an emulated second queue, or -1 if none */
    int emulate_second_queue;
 
+   /** Queues with a kernel context of their own in the graphics family */
+   uint32_t gfx_queue_count;
+
    struct fd_dev_id dev_id;
    struct fd_dev_info dev_info;
    const struct fd_dev_info *info;

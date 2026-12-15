@@ -108,6 +108,9 @@ def declare_options():
         B("tu_emulate_second_queue", False,
           "Provide a second queue for applications that require it, like the Android framework",
           c_name="emulate_second_queue"),
+        B("tu_second_graphics_queue", False,
+          "Offer a second graphics queue with a kernel context of its own. Only on KGSL, and not together with tu_emulate_second_queue",
+          c_name="second_graphics_queue"),
 
         I("tu_override_graphics_shader_version", 0, 0, 255,
           "Override graphics shader version to force recompilation when TU_BUILD_ID_OVERRIDE is enabled.",

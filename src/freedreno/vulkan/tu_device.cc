@@ -1947,6 +1947,11 @@ tu_physical_device_init(struct tu_physical_device *device,
       }
    }
 
+   device->gfx_queue_count = 1;
+   if (is_kgsl(instance) && instance->drirc.misc.second_graphics_queue &&
+       device->emulate_second_queue < 0)
+      device->gfx_queue_count = TU_MAX_GFX_QUEUES;
+
 #ifdef TU_USE_WSI_PLATFORM
    result = tu_wsi_init(device);
    if (result != VK_SUCCESS) {
@@ -2160,6 +2165,9 @@ tu_GetPhysicalDeviceQueueFamilyProperties2(
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
          p->queueFamilyProperties = *family->properties;
+
+         if (family->type == TU_QUEUE_GFX)
+            p->queueFamilyProperties.queueCount = pdevice->gfx_queue_count;
 
          if (pdevice->emulate_second_queue == static_cast<int>(i))
             p->queueFamilyProperties.queueCount = 2;
@@ -3093,6 +3101,16 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
           VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR);
       uint32_t qfi = queue_create->queueFamilyIndex;
       enum tu_queue_type type = physical_device->queue_families[qfi].type;
+
+      /* tu6_global and the autotuner have room for this many. */
+      if (type == TU_QUEUE_GFX && queue_create->queueCount > TU_MAX_GFX_QUEUES) {
+         result = vk_startup_errorf(physical_device->instance,
+                                    VK_ERROR_INITIALIZATION_FAILED,
+                                    "%u graphics queues requested",
+                                    queue_create->queueCount);
+         goto fail_queues;
+      }
+
       device->queues[qfi] = static_cast<struct tu_queue *>(vk_alloc(
          &device->vk.alloc,
          queue_create->queueCount * sizeof(struct tu_queue), 8,
