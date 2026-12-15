@@ -1045,6 +1045,23 @@ kgsl_timestamp_error(
                     operation, context_id, timestamp, error, strerror(error));
 }
 
+/* After a device loss raised outside the queue thread, wakes the threads
+ * that sleep in kgsl_syncobj_wait_pending(). They check for the loss under
+ * submit_mutex before they sleep, so take it once, as queue_submit_unlock()
+ * does. The caller must not hold submit_mutex.
+ */
+static VkResult
+kgsl_wake_on_device_lost(struct tu_device *device, VkResult result)
+{
+   if (result == VK_ERROR_DEVICE_LOST) {
+      mtx_lock(&device->submit_mutex);
+      mtx_unlock(&device->submit_mutex);
+      u_cnd_monotonic_broadcast(&device->timeline_cond);
+   }
+
+   return result;
+}
+
 static VkResult
 kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned int timestamp)
 {
@@ -1185,7 +1202,9 @@ kgsl_syncobj_wait(struct tu_device *device,
       return VK_TIMEOUT;
 
    case KGSL_SYNCOBJ_STATE_TS: {
-      return wait_timestamp_safe(device, s->queue->msm_queue_id, s->timestamp, abs_timeout_ns);
+      return kgsl_wake_on_device_lost(
+         device, wait_timestamp_safe(device, s->queue->msm_queue_id,
+                                     s->timestamp, abs_timeout_ns));
    }
 
    case KGSL_SYNCOBJ_STATE_FD: {
@@ -1300,7 +1319,10 @@ kgsl_syncobj_wait_any_resolved(struct tu_device* device, struct kgsl_syncobj **s
    }
 
    if (!use_poll) {
-      result = wait_timestamp_safe(device, queue->msm_queue_id, lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
+      result = kgsl_wake_on_device_lost(
+         device, wait_timestamp_safe(device, queue->msm_queue_id,
+                                     lowest_timestamp,
+                                     MIN2(abs_timeout_ns, INT64_MAX)));
    } else {
       int ret, i;
 
@@ -2221,12 +2243,16 @@ kgsl_device_check_status(struct tu_device *device)
          uint32_t value = device->queues[i][q].msm_queue_id;
          VkResult status = get_kgsl_prop(device->fd, KGSL_PROP_GPU_RESET_STAT,
                                        &value, sizeof(value));
-         if (status != VK_SUCCESS)
-            return vk_device_set_lost(&device->vk, "Failed to get GPU reset status");
+         if (status != VK_SUCCESS) {
+            return kgsl_wake_on_device_lost(
+               device, vk_device_set_lost(&device->vk,
+                                          "Failed to get GPU reset status"));
+         }
 
          if (value != KGSL_CTX_STAT_NO_ERROR &&
             value != KGSL_CTX_STAT_INNOCENT_CONTEXT_RESET_EXT) {
-            return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+            return kgsl_wake_on_device_lost(
+               device, vk_device_set_lost(&device->vk, "GPU faulted or hung"));
          }
       }
    }
