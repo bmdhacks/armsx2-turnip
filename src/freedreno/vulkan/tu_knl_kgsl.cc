@@ -66,9 +66,13 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
    return 0;
 }
 
+static void kgsl_queue_drop_carried_wait(struct tu_queue *queue);
+
 static void
 kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
 {
+   kgsl_queue_drop_carried_wait(queue);
+
    struct kgsl_drawctxt_destroy req = {
       .drawctxt_id = queue->msm_queue_id,
    };
@@ -1802,6 +1806,64 @@ kgsl_bind_finalize(struct tu_kgsl_queue_submit *submit)
    }
 }
 
+static void
+kgsl_queue_drop_carried_wait(struct tu_queue *queue)
+{
+   if (!queue->carried_wait)
+      return;
+
+   kgsl_syncobj_destroy(queue->carried_wait);
+   vk_free(&queue->device->vk.alloc, queue->carried_wait);
+   queue->carried_wait = NULL;
+}
+
+/* A semaphore wait also holds back the later submits of its queue. KGSL sees
+ * to that for a submit with commands. One without commands never reaches the
+ * kernel, so keep its waits for the next submit that does.
+ */
+static VkResult
+kgsl_queue_carry_waits(struct tu_queue *queue,
+                       const struct kgsl_syncobj **waits, uint32_t wait_count)
+{
+   struct tu_device *device = queue->device;
+   const struct kgsl_syncobj *carry[wait_count + 1];
+   uint32_t count = 0;
+
+   for (uint32_t i = 0; i < wait_count; i++) {
+      /* The next submit runs after this queue's own work anyway. */
+      if (waits[i]->state == KGSL_SYNCOBJ_STATE_SIGNALED ||
+          (waits[i]->state == KGSL_SYNCOBJ_STATE_TS &&
+           waits[i]->queue == queue))
+         continue;
+      carry[count++] = waits[i];
+   }
+
+   if (count == 0)
+      return VK_SUCCESS;
+
+   if (queue->carried_wait)
+      carry[count++] = queue->carried_wait;
+
+   struct kgsl_syncobj merged;
+   VkResult result = kgsl_syncobj_merge(device, carry, count, &merged);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct kgsl_syncobj *carried_wait = static_cast<struct kgsl_syncobj *>(
+      vk_alloc(&device->vk.alloc, sizeof(merged), 8,
+               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+   if (!carried_wait) {
+      kgsl_syncobj_destroy(&merged);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   *carried_wait = merged;
+   kgsl_queue_drop_carried_wait(queue);
+   queue->carried_wait = carried_wait;
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 kgsl_queue_submit(struct tu_queue *queue, void *_submit,
                   struct vk_sync_wait *waits, uint32_t wait_count,
@@ -1822,7 +1884,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
        * though it will return an incremented fence timestamp (which will
        * never be signaled).
        */
-      const struct kgsl_syncobj *wait_semaphores[wait_count + 1];
+      const struct kgsl_syncobj *wait_semaphores[wait_count + 2];
       for (uint32_t i = 0; i < wait_count; i++) {
          wait_semaphores[i] = &container_of(waits[i].sync,
                                             struct vk_kgsl_syncobj, vk)
@@ -1841,10 +1903,13 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
             .state = KGSL_SYNCOBJ_STATE_SIGNALED,
          };
 
-      wait_semaphores[wait_count] = &last_submit_sync;
+      uint32_t merge_count = wait_count;
+      wait_semaphores[merge_count++] = &last_submit_sync;
+      if (queue->carried_wait)
+         wait_semaphores[merge_count++] = queue->carried_wait;
 
       struct kgsl_syncobj wait_sync;
-      VkResult result = kgsl_syncobj_merge(queue->device, wait_semaphores, wait_count + 1, &wait_sync);
+      VkResult result = kgsl_syncobj_merge(queue->device, wait_semaphores, merge_count, &wait_sync);
       if (result != VK_SUCCESS)
          return result;
       assert(wait_sync.state !=
@@ -1869,6 +1934,9 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
       }
       submit->signal_payload = wait_sync;
 
+      if (tu_device_has_multi_queue(queue->device))
+         return kgsl_queue_carry_waits(queue, wait_semaphores, wait_count);
+
       return VK_SUCCESS;
    }
 
@@ -1878,10 +1946,12 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
    if (submit->bind_cmds.size != 0)
       kgsl_bind_finalize(submit);
 
-   const struct kgsl_syncobj *wait_semaphores[wait_count];
+   const struct kgsl_syncobj *wait_semaphores[wait_count + 1];
    for (uint32_t i = 0; i < wait_count; i++) {
       wait_semaphores[i] = &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
    }
+   if (queue->carried_wait)
+      wait_semaphores[wait_count++] = queue->carried_wait;
 
    struct kgsl_syncobj wait_sync;
    result = kgsl_syncobj_merge(queue->device, wait_semaphores, wait_count, &wait_sync);
@@ -2051,6 +2121,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
    kgsl_syncobj_destroy(&wait_sync);
 
    p_atomic_set(&queue->fence, timestamp);
+
+   kgsl_queue_drop_carried_wait(queue);
 
    submit->signal_payload = (struct kgsl_syncobj) {
       .state = KGSL_SYNCOBJ_STATE_TS,

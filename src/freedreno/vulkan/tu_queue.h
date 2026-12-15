@@ -18,6 +18,8 @@ enum tu_queue_type
    TU_QUEUE_SPARSE,
 };
 
+struct kgsl_syncobj;
+
 struct tu_queue
 {
    struct vk_queue vk;
@@ -36,6 +38,11 @@ struct tu_queue
    unsigned render_pass_idx;
 
    int fence;           /* timestamp/fence of the last queue submission */
+
+   /* KGSL: what the next submit has to wait for besides its own waits, or
+    * NULL. See kgsl_queue_carry_waits().
+    */
+   struct kgsl_syncobj *carried_wait;
 };
 VK_DEFINE_HANDLE_CASTS(tu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 
