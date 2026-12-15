@@ -462,7 +462,8 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    uint32_t cmdbuf_count = vk_submit->command_buffer_count;
 
    VkResult result =
-      tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+      tu_insert_dynamic_cmdbufs(device, queue->vk.index_in_family,
+                                &cmd_buffers, &cmdbuf_count);
    if (result != VK_SUCCESS) {
       queue_submit_unlock(queue, result);
       return result;

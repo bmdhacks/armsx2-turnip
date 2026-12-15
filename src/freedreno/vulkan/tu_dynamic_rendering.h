@@ -22,6 +22,7 @@ VkResult tu_init_dynamic_rendering(struct tu_device *dev);
 void tu_destroy_dynamic_rendering(struct tu_device *dev);
 
 VkResult tu_insert_dynamic_cmdbufs(struct tu_device *dev,
+                                   uint32_t queue_idx,
                                    struct tu_cmd_buffer ***cmds_ptr,
                                    uint32_t *size);
 

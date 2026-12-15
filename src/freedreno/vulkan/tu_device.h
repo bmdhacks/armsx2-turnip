@@ -254,8 +254,10 @@ struct tu6_global
     */
    volatile uint32_t autotune_fence[TU_MAX_GFX_QUEUES];
 
-   /* For recycling command buffers for dynamic suspend/resume comamnds */
-   volatile uint32_t dynamic_rendering_fence;
+   /* For recycling command buffers for dynamic suspend/resume comamnds, one
+    * for each queue.
+    */
+   volatile uint32_t dynamic_rendering_fence[TU_MAX_GFX_QUEUES];
 
    volatile uint32_t dbg_one;
    volatile uint32_t dbg_gmem_total_loads;

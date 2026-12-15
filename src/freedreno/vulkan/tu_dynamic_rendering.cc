@@ -25,17 +25,22 @@
 
 struct dynamic_rendering_entry {
    struct tu_cmd_buffer *cmd_buffer;
+   uint32_t queue_idx; /* The queue cmd_buffer was submitted to */
    uint32_t fence; /* The fence value when cmd_buffer becomes available */
 };
 
 static VkResult
-get_cmd_buffer(struct tu_device *dev, struct tu_cmd_buffer **cmd_buffer_out)
+get_cmd_buffer(struct tu_device *dev, uint32_t queue_idx,
+               struct tu_cmd_buffer **cmd_buffer_out)
 {
    struct tu6_global *global = dev->global_bo_map;
 
    /* Note: because QueueSubmit is serialized, we don't need any locks here.
+    * Submissions finish in order within a queue, but not between queues.
     */
-   uint32_t fence = global->dynamic_rendering_fence;
+   uint32_t fences[TU_MAX_GFX_QUEUES];
+   for (unsigned i = 0; i < TU_MAX_GFX_QUEUES; i++)
+      fences[i] = global->dynamic_rendering_fence[i];
 
    /* Go through the entries and return the finished ones to the pool,
     * shrinking the array of pending entries.
@@ -46,7 +51,7 @@ get_cmd_buffer(struct tu_device *dev, struct tu_cmd_buffer **cmd_buffer_out)
    uint32_t entries = 0;
    util_dynarray_foreach(&dev->dynamic_rendering_pending,
                          struct dynamic_rendering_entry, entry) {
-      if (entry->fence <= fence) {
+      if (entry->fence <= fences[entry->queue_idx]) {
          VkCommandBuffer vk_buf = tu_cmd_buffer_to_handle(entry->cmd_buffer);
          vk_common_FreeCommandBuffers(tu_device_to_handle(dev),
                                       dev->dynamic_rendering_pool, 1, &vk_buf);
@@ -77,6 +82,7 @@ get_cmd_buffer(struct tu_device *dev, struct tu_cmd_buffer **cmd_buffer_out)
 
    struct dynamic_rendering_entry entry = {
       .cmd_buffer = cmd_buffer,
+      .queue_idx = queue_idx,
       .fence = ++dev->dynamic_rendering_fence,
    };
 
@@ -115,9 +121,12 @@ tu_destroy_dynamic_rendering(struct tu_device *dev)
 
 VkResult
 tu_insert_dynamic_cmdbufs(struct tu_device *dev,
+                          uint32_t queue_idx,
                           struct tu_cmd_buffer ***cmds_ptr,
                           uint32_t *size)
 {
+   assert(queue_idx < TU_MAX_GFX_QUEUES);
+
    struct tu_cmd_buffer **old_cmds = *cmds_ptr;
 
    bool has_dynamic = false;
@@ -152,7 +161,8 @@ tu_insert_dynamic_cmdbufs(struct tu_device *dev,
 
          tu_cs_emit_pkt7(&cmd_buffer->cs, CP_MEM_WRITE, 3);
          tu_cs_emit_qw(&cmd_buffer->cs,
-                       global_iova(cmd_buffer, dynamic_rendering_fence));
+                       global_iova_arr(cmd_buffer, dynamic_rendering_fence,
+                                       queue_idx));
          tu_cs_emit(&cmd_buffer->cs, dev->dynamic_rendering_fence);
 
          TU_CALLX(dev, tu_EndCommandBuffer)(tu_cmd_buffer_to_handle(cmd_buffer));
@@ -170,7 +180,7 @@ tu_insert_dynamic_cmdbufs(struct tu_device *dev,
       case SR_IN_CHAIN:
       case SR_IN_CHAIN_AFTER_PRE_CHAIN: {
          assert(!cmd_buffer);
-         VkResult result = get_cmd_buffer(dev, &cmd_buffer);
+         VkResult result = get_cmd_buffer(dev, queue_idx, &cmd_buffer);
          if (result != VK_SUCCESS)
             return result;
 
