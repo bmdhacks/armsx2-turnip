@@ -375,6 +375,16 @@ tu_queue_submit(struct tu_queue *queue, void *submit,
                                                      u_trace_submission_data);
 }
 
+void
+tu_queue_resolve_signals(struct tu_queue *queue, void *submit,
+                         struct vk_sync_signal *signals,
+                         uint32_t signal_count)
+{
+   const struct tu_knl *knl = queue->device->instance->knl;
+   if (knl->queue_resolve_signals)
+      knl->queue_resolve_signals(queue, submit, signals, signal_count);
+}
+
 /**
  * Enumeration entrypoint specific to non-drm devices (ie. kgsl)
  */

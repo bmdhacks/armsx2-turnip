@@ -1660,6 +1660,12 @@ struct tu_kgsl_queue_submit {
    struct util_dynarray bind_cmds;
    struct tu_sparse_vma *cur_vma;
    unsigned cur_vma_range_start;
+
+   /* Set when the commands reached the kernel. kgsl_queue_resolve_signals()
+    * gives the signal sync objects this timestamp.
+    */
+   bool signal_pending;
+   uint32_t signal_timestamp;
 };
 
 static void *
@@ -2033,19 +2039,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
 
    p_atomic_set(&queue->fence, timestamp);
 
-   for (uint32_t i = 0; i < signal_count; i++) {
-      struct kgsl_syncobj *signal_sync =
-         &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
-             ->syncobj;
-      const struct kgsl_syncobj submit_sync = {
-         .state = KGSL_SYNCOBJ_STATE_TS,
-         .queue = queue,
-         .timestamp = timestamp,
-         .fd = -1,
-      };
-
-      kgsl_syncobj_resolve(signal_sync, &submit_sync);
-   }
+   submit->signal_pending = true;
+   submit->signal_timestamp = timestamp;
 
 fail_submit:
    if (result != VK_SUCCESS && u_trace_submission_data && !profiling_submitted) {
@@ -2057,6 +2052,39 @@ fail_submit:
    }
 
    return result;
+}
+
+/* Runs after the u_trace flush in queue_submit(), which reads the command
+ * buffers' trace: once a fence of the submit is resolved and signalled, the
+ * application may free them.
+ */
+static void
+kgsl_queue_resolve_signals(struct tu_queue *queue, void *_submit,
+                           struct vk_sync_signal *signals,
+                           uint32_t signal_count)
+{
+   struct tu_kgsl_queue_submit *submit =
+      static_cast<struct tu_kgsl_queue_submit *>(_submit);
+
+   /* A submit without commands has no trace and was resolved in
+    * kgsl_queue_submit().
+    */
+   if (!submit->signal_pending)
+      return;
+
+   const struct kgsl_syncobj submit_sync = {
+      .state = KGSL_SYNCOBJ_STATE_TS,
+      .queue = queue,
+      .timestamp = submit->signal_timestamp,
+      .fd = -1,
+   };
+
+   for (uint32_t i = 0; i < signal_count; i++) {
+      struct kgsl_syncobj *signal_sync =
+         &container_of(signals[i].sync, struct vk_kgsl_syncobj, vk)
+             ->syncobj;
+      kgsl_syncobj_resolve(signal_sync, &submit_sync);
+   }
 }
 
 static int
@@ -2310,6 +2338,7 @@ static const struct tu_knl kgsl_knl_funcs = {
       .submit_add_entries = kgsl_submit_add_entries,
       .submit_add_bind = kgsl_submit_add_bind,
       .queue_submit = kgsl_queue_submit,
+      .queue_resolve_signals = kgsl_queue_resolve_signals,
       .queue_wait_fence = kgsl_queue_wait_fence,
       .sparse_vma_init = kgsl_sparse_vma_init,
       .sparse_vma_finish = kgsl_sparse_vma_finish,
