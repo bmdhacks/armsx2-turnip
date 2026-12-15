@@ -76,6 +76,9 @@
 #include "ir3/ir3_shader.h"
 #include "tu_entrypoints.h"
 
+/* Queues in the graphics family */
+#define TU_MAX_GFX_QUEUES 2
+
 #define MAX_VBS 32
 #define MAX_VERTEX_ATTRIBS 32
 #define MAX_RTS 8

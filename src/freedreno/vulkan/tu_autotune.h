@@ -6,6 +6,7 @@
 #ifndef TU_AUTOTUNE_H
 #define TU_AUTOTUNE_H
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <deque>
@@ -63,7 +64,9 @@ struct tu_autotune {
    struct tu_suballocator suballoc;
    std::mutex suballoc_mutex;
 
-   /* The next value to assign to tu6_global::autotune_fence, this is incremented during on_submit. */
+   /* The next value to assign to tu6_global::autotune_fence, this is incremented during on_submit. All queues take
+    * their values from it.
+    */
    uint32_t next_fence = 1;
 
    /* A wrapper around a CS which sets the global autotune fence to a certain fence value, this allows for ergonomically
@@ -71,11 +74,12 @@ struct tu_autotune {
     */
    struct submission_entry {
     private:
+      uint32_t queue_idx;
       uint32_t fence;
       struct tu_cs fence_cs;
 
     public:
-      explicit submission_entry(tu_device *device);
+      submission_entry(tu_device *device, uint32_t queue_idx);
 
       ~submission_entry();
 
@@ -94,13 +98,8 @@ struct tu_autotune {
       struct tu_cs *try_get_cs(uint32_t new_fence);
    };
 
-   /* Unified pool for submission CSes.
-    * Note: This is a deque rather than a vector due to the lack of move semantics in the submission_entry.
-    */
-   std::deque<submission_entry> submission_entries;
-
-   /* Returns a CS which will write out the specified fence value to the global BO's autotune fence. */
-   struct tu_cs *get_cs_for_fence(uint32_t fence);
+   /* Returns a CS which will write out the specified fence value to the queue's autotune fence in the global BO. */
+   struct tu_cs *get_cs_for_fence(uint32_t queue_idx, uint32_t fence);
 
    /** RP Entry Management **/
 
@@ -152,10 +151,21 @@ struct tu_autotune {
 
    std::shared_ptr<rp_entry_batch> create_batch() const;
 
-   /* A deque of entry batches that are strongly ordered by the fence value that was written by the GPU, for efficient
-    * iteration and to ensure that we process the entries in the same order they were submitted.
+   /* Submissions finish in the order they were made within a queue, but not between queues: one that waits for a
+    * semaphore is overtaken by later ones on the other queue. So each queue in the graphics family has its own.
     */
-   std::deque<std::shared_ptr<rp_entry_batch>> active_batches;
+   struct queue_state {
+      /* Unified pool for submission CSes.
+       * Note: This is a deque rather than a vector due to the lack of move semantics in the submission_entry.
+       */
+      std::deque<submission_entry> submission_entries;
+
+      /* A deque of entry batches that are strongly ordered by the fence value that was written by the GPU, for
+       * efficient iteration and to ensure that we process the entries in the same order they were submitted.
+       */
+      std::deque<std::shared_ptr<rp_entry_batch>> active_batches;
+   };
+   std::array<queue_state, TU_MAX_GFX_QUEUES> queue_states;
 
    /* Handles processing of entry batches that are pending to be processed.
     *
@@ -163,6 +173,8 @@ struct tu_autotune {
     *       in the on_submit() method, which is called on every submit of a command buffer.
     */
    void process_entries();
+
+   void process_queue_entries(uint32_t queue_idx);
 
    void process_batch_preempt_data(rp_entry_batch &batch);
 
@@ -428,7 +440,7 @@ struct tu_autotune {
     * Note: This must be called from a single-threaded context. There should never be multiple threads calling this
     *       function at the same time.
     */
-   struct tu_cs *on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count);
+   struct tu_cs *on_submit(uint32_t queue_idx, struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count);
 
    /** Preemption Latency Tracking API **/
 

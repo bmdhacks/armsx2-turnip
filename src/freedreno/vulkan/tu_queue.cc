@@ -527,7 +527,8 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
       }
    }
 
-   autotune_cs = device->autotune->on_submit(cmd_buffers, cmdbuf_count);
+   autotune_cs = device->autotune->on_submit(queue->vk.index_in_family,
+                                             cmd_buffers, cmdbuf_count);
    if (autotune_cs) {
       submit_add_entries(device, submit, &dump_cmds, autotune_cs->entries,
                          autotune_cs->entry_count);

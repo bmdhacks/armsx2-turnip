@@ -476,7 +476,7 @@ tu_autotune::get_supported_mod_flags(tu_device *device) const
 
 /** Global Fence and Internal CS Management **/
 
-tu_autotune::submission_entry::submission_entry(tu_device *device): fence(0)
+tu_autotune::submission_entry::submission_entry(tu_device *device, uint32_t queue_idx): queue_idx(queue_idx), fence(0)
 {
    tu_cs_init_ib1(&fence_cs, device, TU_CS_MODE_GROW, 5, "autotune fence cs");
 }
@@ -490,14 +490,14 @@ tu_autotune::submission_entry::~submission_entry()
 bool
 tu_autotune::submission_entry::is_active() const
 {
-   return fence_cs.device->global_bo_map->autotune_fence < fence;
+   return fence_cs.device->global_bo_map->autotune_fence[queue_idx] < fence;
 }
 
 template <chip CHIP>
 static void
-write_fence_cs(struct tu_device *dev, struct tu_cs *cs, uint32_t fence)
+write_fence_cs(struct tu_device *dev, struct tu_cs *cs, uint32_t queue_idx, uint32_t fence)
 {
-   uint64_t dst_iova = dev->global_bo->iova + gb_offset(autotune_fence);
+   uint64_t dst_iova = dev->global_bo->iova + gb_offset(autotune_fence) + queue_idx * sizeof(uint32_t);
    if (CHIP >= A7XX) {
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
       tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = CACHE_FLUSH_TS, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM,
@@ -523,7 +523,7 @@ tu_autotune::submission_entry::try_get_cs(uint32_t new_fence)
    struct tu_device *device = fence_cs.device;
    tu_cs_reset(&fence_cs);
    tu_cs_begin(&fence_cs);
-   TU_CALLX(device, write_fence_cs)(device, &fence_cs, new_fence);
+   TU_CALLX(device, write_fence_cs)(device, &fence_cs, queue_idx, new_fence);
    tu_cs_end(&fence_cs);
    assert(fence_cs.entry_count == 1); /* We expect the initial allocation to be large enough. */
    fence = new_fence;
@@ -532,8 +532,9 @@ tu_autotune::submission_entry::try_get_cs(uint32_t new_fence)
 }
 
 struct tu_cs *
-tu_autotune::get_cs_for_fence(uint32_t fence)
+tu_autotune::get_cs_for_fence(uint32_t queue_idx, uint32_t fence)
 {
+   std::deque<submission_entry> &submission_entries = queue_states[queue_idx].submission_entries;
    for (submission_entry &entry : submission_entries) {
       struct tu_cs *cs = entry.try_get_cs(fence);
       if (cs)
@@ -541,7 +542,7 @@ tu_autotune::get_cs_for_fence(uint32_t fence)
    }
 
    /* If we reach here, we have to allocate a new entry. */
-   submission_entry &entry = submission_entries.emplace_back(device);
+   submission_entry &entry = submission_entries.emplace_back(device, queue_idx);
    struct tu_cs *cs = entry.try_get_cs(fence);
    assert(cs); /* We just allocated it, so it should be available. */
    return cs;
@@ -1736,7 +1737,15 @@ tu_autotune::get_rp_latency_info(uint64_t rp_hash, bool unmark_sensitive)
 void
 tu_autotune::process_entries()
 {
-   uint32_t current_fence = device->global_bo_map->autotune_fence;
+   for (uint32_t i = 0; i < queue_states.size(); i++)
+      process_queue_entries(i);
+}
+
+void
+tu_autotune::process_queue_entries(uint32_t queue_idx)
+{
+   auto &active_batches = queue_states[queue_idx].active_batches;
+   uint32_t current_fence = device->global_bo_map->autotune_fence[queue_idx];
 
    while (!active_batches.empty()) {
       auto &batch = active_batches.front();
@@ -1818,8 +1827,9 @@ tu_autotune::process_batch_preempt_data(rp_entry_batch &batch)
 }
 
 struct tu_cs *
-tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count)
+tu_autotune::on_submit(uint32_t queue_idx, struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count)
 {
+   assert(queue_idx < queue_states.size());
 
    /* This call occurs regularly and we are single-threaded here, so we use this opportunity to process any available
     * entries. It's also important that any entries are processed here because we always want to ensure that we've
@@ -1848,7 +1858,8 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
 
    /* Generate a new fence and the CS for it. */
    const uint32_t new_fence = next_fence++;
-   auto fence_cs = get_cs_for_fence(new_fence);
+   auto fence_cs = get_cs_for_fence(queue_idx, new_fence);
+   auto &active_batches = queue_states[queue_idx].active_batches;
    for (uint32_t i = 0; i < cmd_buffer_count; i++) {
       /* Transfer the entries from the command buffers to the active queue. */
       struct tu_cmd_buffer *cmdbuf = cmd_buffers[i];
@@ -1971,12 +1982,15 @@ tu_autotune::tu_autotune(struct tu_device *device, VkResult &result)
 tu_autotune::~tu_autotune()
 {
    if (TU_AUTOTUNE_FLUSH_AT_FINISH) {
-      while (!active_batches.empty())
-         process_entries();
+      for (uint32_t i = 0; i < queue_states.size(); i++) {
+         while (!queue_states[i].active_batches.empty())
+            process_queue_entries(i);
+      }
       at_log_base("finished processing all entries");
    }
 
-   active_batches.clear();
+   for (queue_state &state : queue_states)
+      state.active_batches.clear();
    tu_bo_suballocator_finish(&suballoc);
 
    if (decision_log)

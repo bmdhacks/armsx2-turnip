@@ -249,9 +249,10 @@ struct tu6_global
     * incremented by the GPU on each submission that includes
     * a tu_autotune::submission_entry CS. This is used to track
     * which submissions have been processed by the GPU before
-    * processing the autotune packet on the CPU.
+    * processing the autotune packet on the CPU. One for each
+    * queue, which run independently of each other.
     */
-   volatile uint32_t autotune_fence;
+   volatile uint32_t autotune_fence[TU_MAX_GFX_QUEUES];
 
    /* For recycling command buffers for dynamic suspend/resume comamnds */
    volatile uint32_t dynamic_rendering_fence;
