@@ -1841,6 +1841,25 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       I->register_format = bi_reg_fmt_for_nir(nir_intrinsic_dest_type(instr));
       I->skip = flags.skip;
 
+      /* G31 2D U32 texel fetches with an X-only mask write one word.
+       * Keep the LOD staging operand and the result mask independent. */
+      const struct pan_model *model = b->shader->inputs->model;
+      if (model && model->gpu_prod_id == PAN_PROD_ID(7, 0, 3) &&
+          b->shader->stage == MESA_SHADER_COMPUTE && sr_count == 1 &&
+          desc.type == BI_INDEX_CONSTANT && instr->def.bit_size == 32 &&
+          nir_def_components_read(&instr->def) == 1) {
+         struct bifrost_texture_operation op = { .packed = desc.value };
+         if (op.op == BIFROST_TEX_OP_FETCH && op.immediate_indices &&
+             op.dimension == 2 && op.lod_or_fetch == BIFROST_TEXTURE_FETCH_TEXEL &&
+             op.format == BIFROST_TEXTURE_FORMAT_U32 && op.mask == 1 &&
+             !op.array && !op.offset_or_bias_disable &&
+             !op.shadow_or_clamp_disable) {
+            I->write_mask = op.mask;
+            bi_emit_cached_split_i32(b, bi_def_index(&instr->def), 1);
+            break;
+         }
+      }
+
       bi_split_def(b, &instr->def);
       break;
    }

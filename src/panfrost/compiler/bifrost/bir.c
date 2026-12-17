@@ -89,6 +89,9 @@ bi_count_write_registers(const bi_instr *ins, unsigned d)
    if (d == 0 && bi_get_opcode_props(ins)->sr_write) {
       switch (ins->op) {
       case BI_OPCODE_TEXC:
+         if (ins->write_mask)
+            return util_bitcount(ins->write_mask);
+         FALLTHROUGH;
       case BI_OPCODE_TEXC_DUAL:
          if (ins->sr_count_2)
             return ins->sr_count;
