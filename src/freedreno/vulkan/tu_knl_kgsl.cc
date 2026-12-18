@@ -29,6 +29,9 @@
 #include "tu_device.h"
 #include "tu_dynamic_rendering.h"
 #include "tu_knl.h"
+#ifdef __ANDROID__
+#include "tu_kgsl_ubwc.h"
+#endif
 #include "tu_queue.h"
 #include "tu_rmv.h"
 
@@ -2292,6 +2295,13 @@ static VkResult
 kgsl_device_init(struct tu_device *dev)
 {
    dev->fd = dev->physical_device->local_fd;
+#ifdef __ANDROID__
+   if (tu_ubwc::should_probe(dev->physical_device->dev_id.chip_id,
+                            debug_get_option("FD_DEV_FEATURES", nullptr))) {
+      dev->enable_tp_ubwc_flag_hint =
+         tu_ubwc::select_hint(dev->fd, dev->enable_tp_ubwc_flag_hint);
+   }
+#endif
    return VK_SUCCESS;
 }
 

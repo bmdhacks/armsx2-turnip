@@ -550,6 +550,7 @@ struct tu_device
    struct tu_perfetto_state perfetto;
    #endif
 
+   bool enable_tp_ubwc_flag_hint;
    bool use_z24uint_s8uint;
    bool use_lrz;
 

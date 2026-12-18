@@ -3034,6 +3034,8 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
 
+   device->enable_tp_ubwc_flag_hint =
+      physical_device->info->props.enable_tp_ubwc_flag_hint;
    result = tu_drm_device_init(device);
    if (result != VK_SUCCESS) {
       vk_free(&device->vk.alloc, device);

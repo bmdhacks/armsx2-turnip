@@ -2352,7 +2352,7 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
             break;
          case REG_A6XX_TPL1_DBG_ECO_CNTL1:
             value = (value & ~A6XX_TPL1_DBG_ECO_CNTL1_TP_UBWC_FLAG_HINT) |
-                    (phys_dev->info->props.enable_tp_ubwc_flag_hint
+                    (dev->enable_tp_ubwc_flag_hint
                         ? A6XX_TPL1_DBG_ECO_CNTL1_TP_UBWC_FLAG_HINT
                         : 0);
             break;

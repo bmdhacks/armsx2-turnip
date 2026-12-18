@@ -130,6 +130,9 @@ endif
 if freedreno_kmds.contains('kgsl')
   tu_flags += '-DTU_HAS_KGSL'
   libtu_files += files('tu_knl_kgsl.cc')
+  if host_machine.system() == 'android'
+    libtu_files += files('tu_kgsl_ubwc.cc')
+  endif
 endif
 
 if freedreno_kmds.contains('msm')
@@ -230,6 +233,12 @@ libvulkan_freedreno = shared_library(
   link_depends : vulkan_icd_link_depends,
   install : true,
 )
+
+if with_tests
+  test('tu-kgsl-ubwc',
+       executable('tu_kgsl_ubwc_test', 'tu_kgsl_ubwc_test.cc', native : true),
+       suite : ['freedreno'])
+endif
 
 if with_symbols_check
   test(
