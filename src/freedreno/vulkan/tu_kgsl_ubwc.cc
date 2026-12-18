@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <mutex>
 #include <pthread.h>
 #include <sys/ioctl.h>
@@ -119,13 +117,16 @@ struct reader {
 // Android can load Turnip in a namespace without access to the EGL loader.
 // Keep these libraries optional even on builds that include the KGSL backend.
 struct system_gl {
+   static constexpr int extent = 512;
    void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
    void *gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
    EGLDisplay display = EGL_NO_DISPLAY;
    EGLContext context = EGL_NO_CONTEXT;
    EGLSurface surface = EGL_NO_SURFACE;
 
-#define LOAD(lib, name) decltype(&::name) name = lib ? reinterpret_cast<decltype(&::name)>(dlsym(lib, #name)) : nullptr
+#define LOAD(lib, name)                                                       \
+   decltype(&::name) name =                                                   \
+      lib ? reinterpret_cast<decltype(&::name)>(dlsym(lib, #name)) : nullptr
    LOAD(egl, eglGetDisplay);
    LOAD(egl, eglInitialize);
    LOAD(egl, eglChooseConfig);
@@ -183,7 +184,7 @@ struct system_gl {
       display = d;
       const EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
          EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
-      const EGLint size[] = { EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE };
+      const EGLint size[] = { EGL_WIDTH, extent, EGL_HEIGHT, extent, EGL_NONE };
       const EGLint version[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
       EGLConfig config;
       EGLint count;
@@ -206,11 +207,12 @@ struct system_gl {
 
    bool sample(reader &gpu, unsigned red, uint32_t *value)
    {
-      // A single fast clear often finishes before the read can be queued.
+      // Keep the GPU busy until the register read is queued. With only
+      // 64 clears an S23 can go idle before every read, even at 1024x1024.
       glEnable(GL_SCISSOR_TEST);
-      for (unsigned row = 0; row < 64; row++) {
+      for (int row = 0; row < extent; row++) {
          const unsigned r = red ^ (row & 1);
-         glScissor(0, row, 64, 1);
+         glScissor(0, row, extent, 1);
          glClearColor(r, 1 - r, 0, 1);
          glClear(GL_COLOR_BUFFER_BIT);
       }
