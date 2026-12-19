@@ -9,12 +9,21 @@ namespace tu_ubwc {
 enum class result { pending, unknown, off, on };
 constexpr unsigned max_tries = 32;
 
+template <typename Info>
 inline bool
-should_probe(uint32_t chip, const char *features)
+should_probe(const Info &info, uint32_t hint_reg, const char *features)
 {
-   // A32 and the Quest 3 have separate defaults despite the similar GPU name.
-   return chip == 0x43050a01 &&
-          !(features && strstr(features, "enable_tp_ubwc_flag_hint="));
+   if (info.chip != 7 || (features && strstr(features, "enable_tp_ubwc_flag_hint=")))
+      return false;
+
+   // Only probe where the command buffer writes the hint from magic_raw.
+   for (const auto &entry : info.magic_raw) {
+      if (!entry.reg)
+         break;
+      if (entry.reg == hint_reg)
+         return true;
+   }
+   return false;
 }
 
 struct samples {

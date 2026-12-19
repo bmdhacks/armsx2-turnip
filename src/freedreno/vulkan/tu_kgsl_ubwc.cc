@@ -23,7 +23,7 @@ namespace tu_ubwc {
 
 namespace {
 
-// A740 drivers sharing compressed images must agree on TP_UBWC_FLAG_HINT.
+// A7xx drivers sharing compressed images must agree on TP_UBWC_FLAG_HINT.
 // The register loses its value on power collapse. Sample it immediately
 // after a system GLES clear by submitting behind the clear's native fence.
 struct reader {
@@ -289,7 +289,7 @@ select_hint(int fd, bool fallback)
          pthread_join(worker, nullptr);
 
       const bool ok = p.hint == result::on || p.hint == result::off;
-      mesa_logi("A740 UBWC hint %u (%s, %u samples, %lld us)",
+      mesa_logi("A7xx UBWC hint %u (%s, %u samples, %lld us)",
                 unsigned(ok ? p.hint == result::on : fallback),
                 ok ? "system GLES" : p.stage, p.data.tries,
                 (long long)((os_time_get_nano() - start) / 1000));

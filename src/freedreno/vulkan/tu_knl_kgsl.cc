@@ -2296,7 +2296,7 @@ kgsl_device_init(struct tu_device *dev)
 {
    dev->fd = dev->physical_device->local_fd;
 #ifdef __ANDROID__
-   if (tu_ubwc::should_probe(dev->physical_device->dev_id.chip_id,
+   if (tu_ubwc::should_probe(*dev->physical_device->info, REG_A6XX_TPL1_DBG_ECO_CNTL1,
                             debug_get_option("FD_DEV_FEATURES", nullptr))) {
       dev->enable_tp_ubwc_flag_hint =
          tu_ubwc::select_hint(dev->fd, dev->enable_tp_ubwc_flag_hint);

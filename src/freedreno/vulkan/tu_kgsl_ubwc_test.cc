@@ -10,12 +10,25 @@ int
 main()
 {
    using namespace tu_ubwc;
-   CHECK(should_probe(0x43050a01, nullptr));
-   CHECK(should_probe(0x43050a01, "has_fs_tex_prefetch=0"));
-   CHECK(!should_probe(0x43050a00, nullptr)); // A32
-   CHECK(!should_probe(0x43050b00, nullptr)); // Quest 3
-   CHECK(!should_probe(0x43050a01, "enable_tp_ubwc_flag_hint=0"));
-   CHECK(!should_probe(0x43050a01, "foo=0:enable_tp_ubwc_flag_hint=1:bar=1"));
+   constexpr uint32_t hint_reg = 0xb602;
+   struct {
+      unsigned chip;
+      struct { uint32_t reg, value; } magic_raw[4];
+   } info = {7, {{0xb601, 0}, {hint_reg, 0x40700}}};
+   CHECK(should_probe(info, hint_reg, nullptr));
+   info.magic_raw[1].value = 0x724;
+   CHECK(should_probe(info, hint_reg, "has_fs_tex_prefetch=0"));
+   CHECK(!should_probe(info, hint_reg, "enable_tp_ubwc_flag_hint=0"));
+   CHECK(!should_probe(info, hint_reg, "foo=0:enable_tp_ubwc_flag_hint=1:bar=1"));
+   info.chip = 6;
+   CHECK(!should_probe(info, hint_reg, nullptr));
+   info.chip = 8;
+   CHECK(!should_probe(info, hint_reg, nullptr));
+   info.chip = 7;
+   info.magic_raw[1].reg = 0;
+   CHECK(!should_probe(info, hint_reg, nullptr));
+   info.magic_raw[2].reg = hint_reg;
+   CHECK(!should_probe(info, hint_reg, nullptr));
 
    samples s;
    CHECK(s.add(0x40700) == result::pending);
