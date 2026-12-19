@@ -9,6 +9,8 @@
 #include "compiler/nir/nir_builder.h"
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
+#include "nir_range_analysis.h"
+#include "util/hash_table.h"
 #include "util/perf/cpu_trace.h"
 #include <sys/stat.h>
 
@@ -210,13 +212,29 @@ bi_vectorize_filter(const nir_instr *instr, const void *data)
       return MAX2(1, 32 / bit_size);
 }
 
+struct bifrost_mem_access_options {
+   unsigned arch;
+   bool word_aligned_global_loads;
+};
+
+/* G31 can load adjacent 32-bit words at four-byte alignment, including
+ * across cache lines and pages. Keep typed, bounded, shared, and write
+ * accesses on their existing alignment rules. */
+static bool
+bifrost_word_aligned_global_load(const struct bifrost_mem_access_options *mem,
+                                 nir_intrinsic_op op, unsigned bit_size)
+{
+   return mem->word_aligned_global_loads && bit_size == 32 &&
+          (op == nir_intrinsic_load_global || op == nir_intrinsic_load_global_constant);
+}
+
 static bool
 mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
                  unsigned num_components, int64_t hole_size,
                  nir_intrinsic_instr *low, nir_intrinsic_instr *high,
                  void *data)
 {
-   unsigned arch = *(unsigned *)data;
+   const struct bifrost_mem_access_options *mem = data;
 
    if (hole_size > 0)
       return false;
@@ -234,10 +252,15 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
    /* Valhall+ (v9+) supports unaligned load/store, so we don't need the
     * combined access to be naturally aligned.
     */
-   if (arch >= 9)
+   if (mem->arch >= 9)
       return true;
 
    const unsigned combined_align = nir_combined_align(align_mul, align_offset);
+   if (combined_align >= 4 &&
+       bifrost_word_aligned_global_load(mem, low->intrinsic, bit_size) &&
+       bifrost_word_aligned_global_load(mem, high->intrinsic, bit_size))
+      return true;
+
    return bytes <= combined_align;
 }
 
@@ -733,7 +756,8 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
                          uint32_t align_offset, bool offset_is_const,
                          enum gl_access_qualifier access, const void *cb_data)
 {
-   unsigned arch = *(unsigned *)cb_data;
+   const struct bifrost_mem_access_options *mem = cb_data;
+   unsigned arch = mem->arch;
    uint32_t align = nir_combined_align(align_mul, align_offset);
    assert(util_is_power_of_two_nonzero(align));
 
@@ -762,7 +786,8 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
     * split them for alignment there.
     */
    unsigned required_align = util_next_power_of_two(bytes);
-   if (arch >= 9) {
+   if (arch >= 9 ||
+       (align >= 4 && bifrost_word_aligned_global_load(mem, intrin, bit_size))) {
       required_align = MIN2(align, required_align);
    } else if (align < required_align) {
       bytes = align;
@@ -821,6 +846,56 @@ static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
 static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
 static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
 
+static bool
+bi_split_aligned_offset(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_u2u64 || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar sum = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+   if (sum.def->bit_size != 32 || !nir_scalar_is_alu(sum) ||
+       nir_scalar_alu_op(sum) != nir_op_iadd)
+      return false;
+
+   nir_scalar base = nir_scalar_chase_alu_src(sum, 0);
+   nir_scalar offset = nir_scalar_chase_alu_src(sum, 1);
+   if (nir_scalar_is_const(base)) {
+      nir_scalar temporary = base;
+      base = offset;
+      offset = temporary;
+   }
+   if (!nir_scalar_is_const(offset) || nir_scalar_is_const(base))
+      return false;
+
+   struct hash_table *lsb_cache = data;
+   unsigned lsb_zero = MIN2(nir_def_num_lsb_zero(lsb_cache, base), 31);
+   uint32_t mask = (UINT32_C(1) << lsb_zero) - 1;
+   uint32_t constant = nir_scalar_as_uint(offset);
+   uint32_t tail = constant & mask;
+   if (!tail)
+      return false;
+
+   /* An aligned 32-bit sum can wrap, but adding the low bits afterwards
+    * cannot. The vectorizer can now compare offsets within the aligned span. */
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *aligned = nir_iadd_imm(b, nir_channel(b, base.def, base.comp),
+                                 constant & ~mask);
+   nir_def *wide = nir_iadd_imm(b, nir_u2u64(b, aligned), tail);
+   nir_def_rewrite_uses(&alu->def, wide);
+   return true;
+}
+
+static bool
+bi_split_aligned_offsets(nir_shader *nir)
+{
+   struct hash_table lsb_cache;
+   _mesa_pointer_hash_table_init(&lsb_cache, NULL);
+   bool progress = nir_shader_alu_pass(nir, bi_split_aligned_offset,
+                                       nir_metadata_control_flow, &lsb_cache);
+   _mesa_hash_table_fini(&lsb_cache, NULL);
+   return progress;
+}
+
 void
 bifrost_postprocess_nir(nir_shader *nir,
                         const struct pan_compile_inputs *inputs,
@@ -829,6 +904,11 @@ bifrost_postprocess_nir(nir_shader *nir,
    MESA_TRACE_FUNC();
 
    const unsigned gpu_arch = inputs->arch;
+   struct bifrost_mem_access_options mem = {
+      .arch = gpu_arch,
+      .word_aligned_global_loads =
+         inputs->model && inputs->model->gpu_prod_id == PAN_PROD_ID(7, 0, 3),
+   };
 
    if (gpu_arch >= 9)
       NIR_PASS(_, nir, pan_nir_lower_image_64bit);
@@ -943,13 +1023,28 @@ bifrost_postprocess_nir(nir_shader *nir,
                nir_var_mem_shared |
                nir_var_mem_ubo /* | nir_var_mem_temp */,
       .callback = mem_vectorize_cb,
-      .cb_data = (void *)&gpu_arch,
+      .cb_data = &mem,
       .robust_modes = inputs->robust_modes,
    };
 
    /* Only allow vectorization of SSBOs when no robustness2 is configured */
    if (!(inputs->robust_modes & nir_var_mem_ssbo))
       vectorize_opts.modes |= nir_var_mem_ssbo;
+
+   if (mem.word_aligned_global_loads && nir->info.stage == MESA_SHADER_COMPUTE) {
+      /* Expose adjacent words inside a zero-extended, aligned 32-bit
+       * offset before combining global loads. */
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_cse);
+      bool split_offsets = false;
+      NIR_PASS(split_offsets, nir, bi_split_aligned_offsets);
+      if (split_offsets) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vectorize_opts);
 
@@ -1002,7 +1097,7 @@ bifrost_postprocess_nir(nir_shader *nir,
                nir_var_shader_temp | nir_var_function_temp |
                nir_var_mem_global | nir_var_mem_shared,
       .callback = mem_access_size_align_cb,
-      .cb_data = (void *) &gpu_arch,
+      .cb_data = &mem,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_size_options);
 
