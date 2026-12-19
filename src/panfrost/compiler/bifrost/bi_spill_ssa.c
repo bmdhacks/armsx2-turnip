@@ -11,6 +11,7 @@
 #include "util/ralloc.h"
 #include "util/u_dynarray.h"
 #include "util/u_qsort.h"
+#include "panfrost/lib/pan_props.h"
 #include "bi_builder.h"
 #include "bifrost_nir.h"
 #include "compiler.h"
@@ -154,7 +155,14 @@ struct spill_block {
    struct next_uses next_use_out;
 };
 
+struct spill_sink {
+   bi_block *edge;
+   bi_instr *store;
+};
+
 struct spill_ctx {
+   struct spill_sink *sinks;
+
    void *memctx;
    bi_context *shader;
    bi_block *block;
@@ -409,7 +417,7 @@ choose_spill_position(struct spill_ctx *ctx, unsigned node, bi_cursor fallback,
    }
 }
 
-static void
+static bi_instr *
 insert_spill(bi_builder *b, struct spill_ctx *ctx, unsigned node)
 {
    assert(node < ctx->n_alloc);
@@ -418,7 +426,7 @@ insert_spill(bi_builder *b, struct spill_ctx *ctx, unsigned node)
       bi_index idx = reconstruct_index(ctx, node);
       bi_index mem = bi_index_as_mem(idx, ctx);
 
-      bi_memmov_to(b, mem, idx);
+      bi_instr *store = bi_memmov_to(b, mem, idx);
 
       /* We only need the extra registers reserved if we actually spilled
        * instead of just remat.
@@ -426,6 +434,38 @@ insert_spill(bi_builder *b, struct spill_ctx *ctx, unsigned node)
       b->shader->has_spill_pcopy_reserved = true;
 
       BITSET_SET(ctx->spill_map_store, node);
+      return store;
+   }
+
+   return NULL;
+}
+
+static void
+record_invocation_spill(struct spill_ctx *ctx, unsigned node, bi_instr *store,
+                        bi_block *pred, const struct spill_block *before)
+{
+   if (!ctx->sinks || !store || bi_num_successors(pred) != 1)
+      return;
+
+   bi_block *entry = ctx->ssa_def_blocks[node];
+   bi_instr *def = ctx->ssa_defs[node];
+   if (entry == pred || entry->index != 0 || def->op != BI_OPCODE_MOV_I32 ||
+       def->src[0].type != BI_INDEX_REGISTER)
+      return;
+
+   const unsigned first = bi_preload_reg(BI_PRELOAD_GLOBAL_ID_0, ctx->arch);
+   const unsigned axis = def->src[0].value - first;
+   if (axis >= 3 || ctx->sinks[axis].store)
+      return;
+
+   /* W_exit describes the registers after the predecessor's last instruction.
+    * The spill can use that value on the edge without extending its lifetime
+    * through a block where it has already been evicted. */
+   for (unsigned i = 0; i < before->nW_exit; ++i) {
+      if (before->W_exit[i] == node) {
+         ctx->sinks[axis] = (struct spill_sink) { .edge = pred, .store = store };
+         return;
+      }
    }
 }
 
@@ -623,7 +663,8 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
       bi_cursor c = choose_spill_position(ctx, v, bi_along_edge(pred, succ),
                                           bi_edge_to_block(pred, succ));
       bi_builder b = bi_init_builder(ctx->shader, c);
-      insert_spill(&b, ctx, v);
+      bi_instr *store = insert_spill(&b, ctx, v);
+      record_invocation_spill(ctx, v, store, pred, sp);
    }
 
    /* Variables in W at the start of succ must be defined along the edge. */
@@ -1471,6 +1512,35 @@ record_ssa_defs(bi_context *ctx, bi_instr **defs, bi_block **blocks)
    }
 }
 
+/* The store runs at the end of a block with a single successor. Keep the
+ * entry store if any load would execute earlier, or if the slot has another
+ * writer. A phi reads its source on an incoming edge, so leave it alone. */
+static void
+bi_sink_invocation_spill(bi_context *ctx, struct spill_sink sink)
+{
+   bi_index slot = sink.store->dest[0];
+   bi_foreach_block(ctx, block) {
+      bool after_store = block != sink.edge && bi_block_dominates(sink.edge, block);
+      bi_foreach_instr_in_block(block, I) {
+         if (I == sink.store)
+            continue;
+         bi_foreach_dest(I, d) {
+            if (I->dest[d].memory && bi_is_equiv(I->dest[d], slot))
+               return;
+         }
+         bi_foreach_src(I, s) {
+            if (I->src[s].memory && bi_is_equiv(I->src[s], slot) &&
+                (!after_store || I->op == BI_OPCODE_PHI))
+               return;
+         }
+      }
+   }
+
+   bi_cursor cursor = bi_after_block_logical(sink.edge);
+   bi_remove_instruction(sink.store);
+   bi_builder_insert(&cursor, sink.store);
+}
+
 /*
  * spill to keep the number of registers in use
  * below `k`
@@ -1559,9 +1629,15 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
       min_algorithm(&sctx);
    }
 
+   const struct pan_model *model = ctx->inputs->model;
+   const bool sink_invocation_spills = model && ctx->stage == MESA_SHADER_COMPUTE &&
+                                      model->gpu_prod_id == PAN_PROD_ID(7, 0, 3);
+   struct spill_sink sinks[3] = {};
+
    /* Now that all blocks are processed separately, stitch it together */
    bi_foreach_block(ctx, block) {
       struct spill_ctx sctx = {
+         .sinks = sink_invocation_spills ? sinks : NULL,
          .memctx = memctx,
          .shader = ctx,
          .n_alloc = n,
@@ -1588,6 +1664,11 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          /* After spilling phi sources, insert coupling code */
          insert_coupling_code(&sctx, *pred, block);
       }
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sinks); ++i) {
+      if (sinks[i].store)
+         bi_sink_invocation_spill(ctx, sinks[i]);
    }
 
    ralloc_free(memctx);
