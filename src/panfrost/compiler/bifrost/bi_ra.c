@@ -4,6 +4,7 @@
  */
 
 #include "util/u_memory.h"
+#include "panfrost/model/pan_model.h"
 #include "bi_debug.h"
 #include "bi_builder.h"
 #include "compiler.h"
@@ -1291,6 +1292,10 @@ bi_register_allocate(bi_context *ctx)
    unsigned max_iters = 2000;
    /* Number of bytes of memory we've spilled into */
    unsigned spill_count = ctx->info.tls_size;
+   const bool g52_workgroup = ctx->arch == 7 && ctx->inputs->model &&
+      ctx->inputs->model->gpu_prod_id == PAN_PROD_ID(7, 4, 2) &&
+      mesa_shader_stage_is_compute(ctx->nir->info.stage) &&
+      ctx->nir->info.shared_size && !spill_count;
 
    if (ctx->arch >= 9)
       va_lower_split_64bit(ctx);
@@ -1320,6 +1325,13 @@ bi_register_allocate(bi_context *ctx)
           ctx->nir->info.shared_size && !spill_count &&
           register_demand <= 40)
          regs_to_use = MIN2(regs_to_use, 32);
+
+      /* Post-SSA constraints can prevent a compute shader near the limit
+       * from fitting into 32 registers. Leave two registers of headroom
+       * during spilling to preserve full thread occupancy on Mali-G52.
+       */
+      if (g52_workgroup && register_demand > 30 && register_demand <= 44)
+         regs_to_use = MIN2(regs_to_use, 30);
 
       if (register_demand > regs_to_use) {
          /* spill registers if we can */
