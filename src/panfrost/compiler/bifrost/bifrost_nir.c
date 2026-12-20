@@ -318,14 +318,100 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
 }
 
-static void
-bi_optimize_late(nir_shader *nir, unsigned arch,
-                const struct pan_shader_info *info)
+static nir_alu_instr *
+bi_scalar_contract_pow(nir_instr *instr)
 {
+   if (!instr || instr->type != nir_instr_type_alu)
+      return NULL;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_fpow || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1 || nir_alu_instr_is_exact(alu) ||
+       nir_alu_instr_no_contract(alu))
+      return NULL;
+
+   return alu;
+}
+
+static bool
+bi_lower_push_constant_pow(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_alu_instr *power[3];
+         power[0] = bi_scalar_contract_pow(instr);
+         if (!power[0])
+            continue;
+
+         nir_scalar exponent = nir_scalar_chase_alu_src(nir_get_scalar(&power[0]->def, 0), 1);
+         nir_instr *producer = nir_def_instr(exponent.def);
+         if (producer->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *load = nir_instr_as_intrinsic(producer);
+         if (load->intrinsic != nir_intrinsic_load_push_constant ||
+             !nir_src_is_const(load->src[0]))
+            continue;
+
+         power[1] = bi_scalar_contract_pow(nir_instr_next(instr));
+         power[2] = power[1] ? bi_scalar_contract_pow(nir_instr_next(&power[1]->instr)) : NULL;
+         if (!power[2])
+            continue;
+
+         nir_scalar base[ARRAY_SIZE(power)];
+         bool independent = true;
+         for (unsigned i = 0; i < ARRAY_SIZE(power); ++i) {
+            nir_scalar result = nir_get_scalar(&power[i]->def, 0);
+            base[i] = nir_scalar_chase_alu_src(result, 0);
+            independent &= nir_scalar_equal(exponent, nir_scalar_chase_alu_src(result, 1));
+            for (unsigned j = 0; j < i; ++j)
+               independent &= base[i].def != &power[j]->def;
+         }
+         if (!independent)
+            continue;
+
+         nir_builder b = nir_builder_at(nir_after_instr(&power[2]->instr));
+         nir_def *y = nir_channel(&b, exponent.def, exponent.comp);
+         nir_def *x[ARRAY_SIZE(power)];
+         nir_def *identity[ARRAY_SIZE(power)];
+         nir_def *general[ARRAY_SIZE(power)];
+         for (unsigned i = 0; i < ARRAY_SIZE(power); ++i)
+            x[i] = nir_channel(&b, base[i].def, base[i].comp);
+
+         /* The push constant is uniform. Share one branch across the
+          * powers and apply the same identity as nir_opt_algebraic. */
+         nir_if *branch = nir_push_if(&b, nir_ieq_imm(&b, y, 0x3f800000));
+         for (unsigned i = 0; i < ARRAY_SIZE(power); ++i)
+            identity[i] = nir_fcanonicalize(&b, x[i]);
+         nir_push_else(&b, branch);
+         for (unsigned i = 0; i < ARRAY_SIZE(power); ++i) {
+            b.fp_math_ctrl = power[i]->fp_math_ctrl;
+            general[i] = nir_fpow(&b, x[i], y);
+         }
+         nir_pop_if(&b, branch);
+         for (unsigned i = 0; i < ARRAY_SIZE(power); ++i) {
+            nir_def_rewrite_uses(&power[i]->def, nir_if_phi(&b, identity[i], general[i]));
+            nir_instr_remove(&power[i]->instr);
+         }
+         return nir_progress(true, impl, nir_metadata_none);
+      }
+   }
+   return nir_progress(false, impl, nir_metadata_all);
+}
+
+static void
+bi_optimize_late(nir_shader *nir, const struct pan_compile_inputs *inputs,
+                 const struct pan_shader_info *info)
+{
+   unsigned arch = inputs->arch;
    bool use_kraid = bi_use_kraid(nir, arch);
 
    NIR_PASS(_, nir, nir_opt_shrink_stores, false /* shrink_image_store */);
    bi_optimize_loop(nir, arch, false /* allow_copies */);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && inputs->model &&
+       (inputs->model->gpu_prod_id == PAN_PROD_ID(7, 0, 3) ||
+        inputs->model->gpu_prod_id == PAN_PROD_ID(7, 4, 2)))
+      NIR_PASS(_, nir, bi_lower_push_constant_pow);
 
    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
 
@@ -1573,7 +1659,7 @@ bifrost_compile_shader_nir(nir_shader *nir,
       bifrost_handle_unified_idvs_shader(nir);
    }
 
-   bi_optimize_late(nir, arch, info);
+   bi_optimize_late(nir, inputs, info);
 
    /* Lower constants to scalar but then immediately fold so we get minimum-
     * width vectors instead of scalars
