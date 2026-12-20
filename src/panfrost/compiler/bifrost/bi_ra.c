@@ -1327,11 +1327,11 @@ bi_register_allocate(bi_context *ctx)
          regs_to_use = MIN2(regs_to_use, 32);
 
       /* Post-SSA constraints can prevent a compute shader near the limit
-       * from fitting into 32 registers. Leave two registers of headroom
+       * from fitting into 32 registers. Leave one register of headroom
        * during spilling to preserve full thread occupancy on Mali-G52.
        */
-      if (g52_workgroup && register_demand > 30 && register_demand <= 44)
-         regs_to_use = MIN2(regs_to_use, 30);
+      if (g52_workgroup && register_demand > 31 && register_demand <= 44)
+         regs_to_use = MIN2(regs_to_use, 31);
 
       if (register_demand > regs_to_use) {
          /* spill registers if we can */
