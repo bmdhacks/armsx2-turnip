@@ -1229,8 +1229,10 @@ add_gpus([
 
 add_gpus([
         # These are named as Adreno730v3 or Adreno725v1.
-        GPUId(chip_id=0x07030002, name="FD725"),
-        GPUId(chip_id=0xffff07030002, name="FD725"),
+        # Test build: reported as 730, so ARMSX2 builds that bound their
+        # Adreno 7xx self-read rules at 730 apply them on this chip.
+        GPUId(chip_id=0x07030002, name="FD730"),
+        GPUId(chip_id=0xffff07030002, name="FD730"),
     ], A6xxGPUInfo(
         CHIP.A7XX,
         [a7xx_base, a7xx_gen1, GPUProps(QCTDD09112208 = True)],
