@@ -455,8 +455,8 @@ tu_autotune::get_replay_cost() const
    cost.per_bin = entry->per_bin;
    cost.per_vertex = entry->per_vertex;
 
-   /* Calibration and A/B. On Android these are debug.mesa.tu.autotune.replay.draw, debug.mesa.tu.autotune.replay.k and
-    * debug.mesa.tu.autotune.replay.bin.
+   /* Calibration and A/B. On Android these are debug.mesa.tu.autotune.replay.draw, debug.mesa.tu.autotune.replay.k,
+    * debug.mesa.tu.autotune.replay.bin and debug.mesa.tu.autotune.replay.vertex.
     */
    cost.per_draw = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_DRAW", cost.per_draw), 0, UINT32_MAX);
    cost.per_draw_bin = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_K", cost.per_draw_bin), 0, UINT32_MAX);
@@ -464,8 +464,9 @@ tu_autotune::get_replay_cost() const
    cost.per_vertex = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_VERTEX", cost.per_vertex), 0, UINT32_MAX);
 
    if (TU_DEBUG(STARTUP))
-      mesa_logi("TU_AUTOTUNE: %s replay cost %" PRIu32 " per draw, %" PRIu32 " per draw and bin, %" PRIu32 " per bin",
-                name ? name : "?", cost.per_draw, cost.per_draw_bin, cost.per_bin);
+      mesa_logi("TU_AUTOTUNE: %s replay cost %" PRIu32 " per draw, %" PRIu32 " per draw and bin, %" PRIu32 " per bin, %" PRIu32
+                " per vertex",
+                name ? name : "?", cost.per_draw, cost.per_draw_bin, cost.per_bin, cost.per_vertex);
 
    return cost;
 }

@@ -196,7 +196,8 @@ measured for: scored across the four measured GPUs it is the one default that
 takes the Flip 2's gains and slows no title near its frame budget on the slow
 GPUs. The Adreno 610 has no row because it is forced to PREFER_SYSMEM, so the
 chooser never runs there. `TU_AUTOTUNE_REPLAY_DRAW`, `TU_AUTOTUNE_REPLAY_K` and
-`TU_AUTOTUNE_REPLAY_BIN` override the table and the default. On the Duo those two
+`TU_AUTOTUNE_REPLAY_BIN` override the table and the default (`TU_AUTOTUNE_REPLAY_VERTEX`
+for the vertex cost below). On the Duo those two
 passes go direct (NASCAR's frame -1.7 ms of GPU time when its feedback-loop pass is
 split, Shadow of the Colossus -1.06 ms on the emulator's normal road), while God of
 War II's tiled 28- and 91-draw passes and every small tiled pass stay tiled.
@@ -204,6 +205,22 @@ War II's tiled 28- and 91-draw passes and every small tiled pass stay tiled.
 if it was forced, and the estimate's terms, so the constants can be scored against
 per-pass timings. Record and per-GPU calibration runbook: ARMSX2 umbrella,
 `devs/bmdhacks/campaigns/duo-driver-next-2026-10-23/replay-cost/`.
+
+**A cost for replayed vertices (`tu/autotune: let the replay cost count vertices`,
+`… charge the Adreno 650 30 bytes a replayed vertex`).** The binning pass also runs
+the vertex program of every draw once more, which a cost per draw does not see: a
+pass of a few large draws was sent to GMEM. The replay cost adds
+`vertices * per_vertex` when more than one bin is drawn. Indirect draws count no
+vertices. Only the Adreno 650 has a value, 30; every other GPU has 0, as before.
+On the Retroid Flip 2 it takes 10 to 11% off God of War II's GPU time at 1x (2.73
+to 2.44 ms, and 2.85 to 2.56), where the pass of 113 draws and 325,000 vertices
+goes direct, and changes nothing at 2x. Over 20 GS dumps the GPU time against 0 is
+1.000 at 1x and 0.998 at 2x, and no dump loses more than the spread of its rounds
+by more than 1%. With 17,000 per draw and bin that pass is chosen rightly at 1x
+above 20 to 23.5 and wrongly at 2x above 54.8. More per draw and bin (28,000) also
+gains 11% on Jak II at 1x, but sits 2% under the value at which God of War II
+turns the wrong way at 2x, and Jak II is far under its frame budget. Record: ARMSX2
+umbrella, `devs/bmdhacks/campaigns/vu1-hle-2026-12-25/results/round2/drivercost/`.
 
 **Register restore after a context switch on Adreno 7xx (`tu: restore the a7xx
 RB clear/buffer/CCU registers when switching back into a command buffer`).** On
