@@ -6606,6 +6606,7 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
    }
 
    dst->drawcall_count += src->drawcall_count;
+   dst->drawcall_vertex_count += src->drawcall_vertex_count;
 }
 
 void
@@ -9319,6 +9320,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       const_cast<char *>(program->stage_blake3[MESA_SHADER_GEOMETRY]),
       const_cast<char *>(program->stage_blake3[MESA_SHADER_FRAGMENT]));
 
+   cmd->state.rp.drawcall_vertex_count += draw_count;
    return tu6_emit_pending_draw_state<CHIP>(cmd, cs, indexed, true);
 }
 
@@ -10505,6 +10507,7 @@ tu_fastdraw_one(VkCommandBuffer commandBuffer,
     * tu6_draw_common().
     */
    rp->drawcall_count++;
+   rp->drawcall_vertex_count += rec->index_count;
    rp->drawcall_bandwidth_per_sample_sum += bake->bw_sum;
    if ((CHIP == A7XX && bake->feedback_loops != 0) ||
        (CHIP == A6XX && bake->fb_flush)) {

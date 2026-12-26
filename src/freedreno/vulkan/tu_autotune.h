@@ -265,6 +265,7 @@ struct tu_autotune {
       uint32_t per_draw = 0;
       uint32_t per_draw_bin = 0;
       uint32_t per_bin = 0;
+      uint32_t per_vertex = 0;
    } replay_cost;
    replay_cost_t get_replay_cost() const;
 

@@ -360,6 +360,8 @@ struct tu_render_pass_state
    bool read_only_input_attachments;
 
    uint32_t drawcall_count;
+   /* ARMSX2: vertices or indices of those draws, for the autotuner's replay cost. Indirect draws count none. */
+   uint64_t drawcall_vertex_count;
 
    /* A calculated "draw cost" value for renderpass, which tries to
     * estimate the bandwidth-per-sample of all the draws according

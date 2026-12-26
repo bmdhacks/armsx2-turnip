@@ -421,15 +421,16 @@ struct replay_cost_entry {
    uint32_t per_draw;
    uint32_t per_draw_bin;
    uint32_t per_bin;
+   uint32_t per_vertex;
 };
 
 static constexpr replay_cost_entry replay_cost_table[] = {
-   { "FD722", 0, 1800, 0 },
-   { "FD650", 0, 17000, 0 },
-   { "FD740", 0, 72000, 0 },
+   { "FD722", 0, 1800, 0, 0 },
+   { "FD650", 0, 17000, 0, 0 },
+   { "FD740", 0, 72000, 0, 0 },
 };
 
-static constexpr replay_cost_entry replay_cost_default = { nullptr, 0, 6000, 0 };
+static constexpr replay_cost_entry replay_cost_default = { nullptr, 0, 6000, 0, 0 };
 
 tu_autotune::replay_cost_t
 tu_autotune::get_replay_cost() const
@@ -447,6 +448,7 @@ tu_autotune::get_replay_cost() const
    cost.per_draw = entry->per_draw;
    cost.per_draw_bin = entry->per_draw_bin;
    cost.per_bin = entry->per_bin;
+   cost.per_vertex = entry->per_vertex;
 
    /* Calibration and A/B. On Android these are debug.mesa.tu.autotune.replay.draw, debug.mesa.tu.autotune.replay.k and
     * debug.mesa.tu.autotune.replay.bin.
@@ -454,6 +456,7 @@ tu_autotune::get_replay_cost() const
    cost.per_draw = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_DRAW", cost.per_draw), 0, UINT32_MAX);
    cost.per_draw_bin = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_K", cost.per_draw_bin), 0, UINT32_MAX);
    cost.per_bin = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_BIN", cost.per_bin), 0, UINT32_MAX);
+   cost.per_vertex = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_VERTEX", cost.per_vertex), 0, UINT32_MAX);
 
    if (TU_DEBUG(STARTUP))
       mesa_logi("TU_AUTOTUNE: %s replay cost %" PRIu32 " per draw, %" PRIu32 " per draw and bin, %" PRIu32 " per bin",
@@ -1226,7 +1229,8 @@ struct tu_autotune::rp_history {
          const uint64_t replayed_bins = bins > 1 ? bins - 1 : 0;
          const uint64_t replay_bandwidth =
             rp_state->drawcall_count * (replay.per_draw + static_cast<uint64_t>(replay.per_draw_bin) * replayed_bins) +
-            static_cast<uint64_t>(replay.per_bin) * replayed_bins;
+            static_cast<uint64_t>(replay.per_bin) * replayed_bins +
+            (replayed_bins ? rp_state->drawcall_vertex_count * replay.per_vertex : 0);
 
          /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU).
           *
@@ -2372,11 +2376,11 @@ tu_autotune::log_decision(struct tu_cmd_buffer *cmd_buffer, bool sysmem)
    }
 
    fprintf(decision_log,
-           "cb=%" PRIu32 " rp=%" PRIu32 " t_ms=%.3f draws=%" PRIu32 " bins=%" PRIu32 "x%" PRIu32 " area=%" PRIu32
+           "cb=%" PRIu32 " rp=%" PRIu32 " t_ms=%.3f draws=%" PRIu32 " vertices=%" PRIu64 " bins=%" PRIu32 "x%" PRIu32 " area=%" PRIu32
            "x%" PRIu32 " fb=%" PRIu32 "x%" PRIu32 "x%" PRIu32 " sys_bpp=%" PRIu32 " gmem_bpp=%" PRIu32 " %s mode=%s"
            " reason=%s\n",
            cb_ctx.serial, cb_ctx.rp_index, (os_time_get_nano() - decision_log_start_ns) / 1e6,
-           rp_state->drawcall_count, tiles.width, tiles.height, area.width, area.height, framebuffer->width,
+           rp_state->drawcall_count, rp_state->drawcall_vertex_count, tiles.width, tiles.height, area.width, area.height, framebuffer->width,
            framebuffer->height, framebuffer->layers, pass->sysmem_bandwidth_per_pixel, pass->gmem_bandwidth_per_pixel,
            est, sysmem ? "SYSMEM" : "GMEM",
            rp_state->force_render_mode_reason ? rp_state->force_render_mode_reason : "-");
