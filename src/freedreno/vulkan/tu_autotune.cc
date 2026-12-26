@@ -397,6 +397,11 @@ tu_autotune::get_env_config()
  * the Colossus 101255 0.874, SM3 0.915, OutRun 0.924). The frames match to within the device's run-to-run noise, about
  * one pixel per frame: it does not draw the same frame twice with any pack.
  *
+ * per_vertex, 30 on the Adreno 650: GMEM runs each vertex once more to sort triangles into bins. God of War II draws
+ * 480,000 indices a field in a few hundred draws; at 1x its large pass took 1.9 ms in GMEM and 1.3 ms in SYSMEM. 30 and
+ * 60 both send it to SYSMEM, 60 also the 2x pass that is faster in GMEM. Ten other games keep their GPU time within 1%
+ * (one within 3%, its large pass unchanged). Not measured on another GPU, so the other rows have 0.
+ *
  * Adreno 740 (FD740), Retroid Pocket Nova (Snapdragon 8 Gen 2, KGSL chip id 0x43050a01): 72,000 is the geometric middle
  * of the range 27,400 to 190,900 where the summed regret stays within 0.25 ms per frame of its minimum on 19 dumps
  * (16.5 ms per frame at 0, 0.52 at 72,000). Over 20 dumps at 2x the frame time is 0.949 of the time without the term
@@ -426,7 +431,7 @@ struct replay_cost_entry {
 
 static constexpr replay_cost_entry replay_cost_table[] = {
    { "FD722", 0, 1800, 0, 0 },
-   { "FD650", 0, 17000, 0, 0 },
+   { "FD650", 0, 17000, 0, 30 },
    { "FD740", 0, 72000, 0, 0 },
 };
 
